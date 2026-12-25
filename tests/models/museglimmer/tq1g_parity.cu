@@ -107,6 +107,70 @@ void dot_case(int rows, int K, std::mt19937& g) {
     cudaFree(dy);
 }
 
+// iq_mmvq type 144 at n = 1, 8, 17 and 40 columns: a column's result must be the bits of the single-column call on
+// that column (the kernel's column passes and its wider tiles group no partial sums across columns).
+void cols_case(int rows, int K, std::mt19937& g) {
+    const int nb = K / 256, xb = K / 32;
+    std::vector<uint8_t> w((size_t) rows * nb * 58);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& v : w) v = (uint8_t) byte(g);
+    for (size_t b = 0; b < (size_t) rows * nb; ++b) {
+        w[b * 58 + 56] = (uint8_t) (120 + (g() % 16));
+        w[b * 58 + 57] = (uint8_t) (120 + (g() % 16));
+    }
+    const int counts[] = {1, 8, 17, 40};
+    const int cmax = 40;
+    std::vector<uint8_t> xq((size_t) cmax * xb * 36);
+    for (int c = 0; c < cmax; ++c) {
+        std::uniform_int_distribution<int> q(-127, 127);
+        const float d = 0.011f + 0.001f * (float) (c % 7);
+        for (int b = 0; b < xb; ++b) {
+            __half dh = __float2half(d);
+            std::memcpy(&xq[((size_t) c * xb + b) * 36], &dh, 2);
+            const __half sh = __float2half(3.5f);
+            std::memcpy(&xq[((size_t) c * xb + b) * 36 + 2], &sh, 2);
+            for (int j = 0; j < 32; ++j)
+                xq[((size_t) c * xb + b) * 36 + 4 + j] = (uint8_t) (int8_t) q(g);
+        }
+    }
+    uint8_t *dw = nullptr, *dx = nullptr;
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&dx, xq.size());
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, xq.data(), xq.size(), cudaMemcpyHostToDevice);
+    std::vector<float> y((size_t) cmax * rows);
+    bool ok = true;
+    for (int nc : counts) {
+        cudaMemcpy(dx, xq.data(), xq.size(), cudaMemcpyHostToDevice);
+        float* dy = nullptr;
+        cudaMalloc(&dy, (size_t) nc * rows * 4);
+        cudaMemset(dy, 0, (size_t) nc * rows * 4);
+        basalt::kernels::iq_mmvq(144, dw, dx, dy, K, rows, nc, nullptr);
+        cudaMemcpy(y.data(), dy, (size_t) nc * rows * 4, cudaMemcpyDeviceToHost);
+        // the same call one column at a time, on the same bytes
+        for (int c = 0; c < nc; ++c) {
+            float* dy1 = nullptr;
+            cudaMalloc(&dy1, (size_t) rows * 4);
+            cudaMemset(dy1, 0, (size_t) rows * 4);
+            basalt::kernels::iq_mmvq(144, dw, dx + (size_t) c * xb * 36, dy1, K, rows, 1, nullptr);
+            std::vector<float> y1((size_t) rows);
+            cudaMemcpy(y1.data(), dy1, (size_t) rows * 4, cudaMemcpyDeviceToHost);
+            for (int r = 0; r < rows && ok; ++r) {
+                uint32_t a = 0, b = 0;
+                std::memcpy(&a, &y[(size_t) c * rows + r], 4);
+                std::memcpy(&b, &y1[(size_t) r], 4);
+                if (a != b) ok = false;
+            }
+            cudaFree(dy1);
+        }
+        cudaFree(dy);
+    }
+    std::printf("       iq_mmvq TQ1_G %d x %d ncols 1, 8, 17, 40: columns bitwise equal to the one-column call\n", rows, K);
+    check(ok, "iq_mmvq type 144 column count does not change a column's bits");
+    cudaFree(dw);
+    cudaFree(dx);
+}
+
 void rot_case(int rows, int K) {
     std::mt19937 g(11);
     std::uniform_real_distribution<float> u(-1.f, 1.f);
@@ -182,6 +246,7 @@ int main() {
     dot_case(8, 256, g);
     dot_case(16, 512, g);
     dot_case(4, 6656, g);
+    cols_case(16, 1024, g);
     rot_case(2, 512);
     rot_case(3, 6656);
     std::printf("tq1g_parity: %s\n", fails ? "FAILED" : "OK");
