@@ -1609,6 +1609,29 @@ static inline float ggml_e4m3_to_fp32(uint8_t b) {
     return sign ? -v : v;
 }
 
+// The Loyal Puli 1.5 ternary block (glimmer-ternary-v1): 256 trits packed five to a byte in TQ1_0's order, a 2-bit
+// gain index per 16 weights (0.62 / 0.86 / 1.12 / 1.48) and an 8-bit log scale per 128 weights, 2^((s - 128) / 24).
+static const float kTq1Gain[4] = {0.62f, 0.86f, 1.12f, 1.48f};
+static float tq1_g_scale(int s) { return exp2f((float) (s - 128) * (1.0f / 24.0f)); }
+void dequantize_row_tq1_g(const block_tq1_g * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TQ1_G == 0);
+    static const uint8_t pow3[5] = {1, 3, 9, 27, 81};
+    const int64_t nb = k / QK_TQ1_G;
+    for (int64_t i = 0; i < nb; i++) {
+        uint8_t u[QK_TQ1_G];
+        for (int d = 0; d < 5; ++d) {
+            for (int j = 0; j < 32; ++j) u[32 * d + j] = (uint8_t) ((((uint16_t) (x[i].qs[j] * pow3[d])) * 3) >> 8);
+            for (int j = 0; j < 16; ++j) u[160 + 16 * d + j] = (uint8_t) ((((uint16_t) (x[i].qs[32 + j] * pow3[d])) * 3) >> 8);
+        }
+        for (int j = 0; j < 16; ++j) u[240 + j] = (uint8_t) ((((uint16_t) (x[i].qh[j & 3] * pow3[j >> 2])) * 3) >> 8);
+        float * yb = y + i * QK_TQ1_G;
+        for (int c = 0; c < 16; ++c) {
+            const float a = kTq1Gain[(x[i].g[c >> 2] >> (2 * (c & 3))) & 3] * tq1_g_scale(x[i].s[c >> 3]);
+            for (int j = 0; j < 16; ++j) yb[16 * c + j] = (float) ((int) u[16 * c + j] - 1) * a;
+        }
+    }
+}
+
 void dequantize_row_mxfp8(const block_mxfp8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_MXFP8 == 0);
     const int64_t nb = k / QK_MXFP8;
@@ -1706,6 +1729,7 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     TYPE(GGML_TYPE_MXFP4, "mxfp4", QK_MXFP4, block_mxfp4, dequantize_row_mxfp4, quantize_row_mxfp4_ref),
     TYPE(GGML_TYPE_NVFP4, "nvfp4", QK_NVFP4, block_nvfp4, dequantize_row_nvfp4, quantize_row_nvfp4_ref),
     TYPE(GGML_TYPE_MXFP8, "mxfp8", QK_MXFP8, block_mxfp8, dequantize_row_mxfp8, quantize_row_mxfp8_ref),
+    TYPE(GGML_TYPE_TQ1_G, "tq1_g", QK_TQ1_G, block_tq1_g, dequantize_row_tq1_g, NULL),
 #undef TYPE
 };
 

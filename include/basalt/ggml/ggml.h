@@ -45,7 +45,8 @@ enum ggml_type {
     GGML_TYPE_NVFP4 = 40,
     GGML_TYPE_Q2_0 = 42,
     GGML_TYPE_MXFP8 = 46,
-    GGML_TYPE_COUNT = 47,
+    GGML_TYPE_TQ1_G = 144,
+    GGML_TYPE_COUNT = 145,
 };
 
 typedef uint16_t ggml_fp16_t;

@@ -396,6 +396,30 @@ inline void dequantize_mxfp4(const uint8_t* block, float* out) {
     }
 }
 
+// ---- TQ1_G (Loyal Puli 1.5 ternary, glimmer-ternary-v1, ggml type 144): 256 elements, 58 bytes.
+//   block = { uint8 qs[48]; uint8 qh[4]; uint8 g[4]; uint8 s[2] }
+//   qs[j] (j < 32) holds base-3 digits 0..4 of weights 32 n + j; qs[32 + j] those of weights 160 + 16 n + j;
+//   qh[j] (j < 4) those of weights 240 + 4 n + j; digit d of a byte q is ((q * 3^d) * 3) >> 8 (0, 1, 2), trit = digit - 1.
+//   weight 16 c + j = trit * gain[(g[c / 4] >> 2 (c % 4)) & 3] * 2^((s[c / 8] - 128) / 24), gain {0.62, 0.86, 1.12, 1.48}.
+inline void dequantize_tq1_g(const uint8_t* block, float* out) {
+    static const float kGain[4] = {0.62f, 0.86f, 1.12f, 1.48f};
+    static const uint8_t kPow3[5] = {1, 3, 9, 27, 81};
+    const uint8_t* qs = block;
+    const uint8_t* qh = block + 48;
+    const uint8_t* g = block + 52;
+    const uint8_t* s = block + 56;
+    uint8_t u[256];
+    for (int d = 0; d < 5; ++d) {
+        for (int j = 0; j < 32; ++j) u[32 * d + j] = (uint8_t)((((uint16_t)(qs[j] * kPow3[d])) * 3) >> 8);
+        for (int j = 0; j < 16; ++j) u[160 + 16 * d + j] = (uint8_t)((((uint16_t)(qs[32 + j] * kPow3[d])) * 3) >> 8);
+    }
+    for (int j = 0; j < 16; ++j) u[240 + j] = (uint8_t)((((uint16_t)(qh[j & 3] * kPow3[j >> 2])) * 3) >> 8);
+    for (int c = 0; c < 16; ++c) {
+        const float a = kGain[(g[c >> 2] >> (2 * (c & 3))) & 3] * std::exp2((float)(s[c >> 3] - 128) / 24.0f);
+        for (int j = 0; j < 16; ++j) out[16 * c + j] = (float)((int)u[16 * c + j] - 1) * a;
+    }
+}
+
 // ---- element types
 inline void dequantize_f32(const uint8_t* p, float* out, int n) {
     std::memcpy(out, p, (size_t)n * 4);

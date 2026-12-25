@@ -450,6 +450,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
     switch (ty) {
         case 40: dq_nvfp4(vx, ibs, y, tid, s); break;
         case 46: dq_mxfp8(vx, ibs, y, tid); break;
+        case 144: dq_tq1_g(vx, ibs, y, tid); break;
         case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;

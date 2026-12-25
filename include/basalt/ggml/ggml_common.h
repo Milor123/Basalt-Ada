@@ -144,6 +144,18 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
+// Loyal Puli 1.5 ternary (glimmer-ternary-v1): a 256-value super-block.  The 256 trits are stored as base-3 digits
+// packed five to a byte in TQ1_0's order (qs[48] and qh[4]); g holds one 2-bit gain index per 16 weights, s one
+// 8-bit log scale per 128 weights.  Value = (trit) * gain[g] * 2^((s - 128) / 24).
+#define QK_TQ1_G 256
+typedef struct {
+    uint8_t qs[48];
+    uint8_t qh[4];
+    uint8_t g[4];
+    uint8_t s[2];
+} block_tq1_g;
+static_assert(sizeof(block_tq1_g) == 58, "wrong tq1_g block size/padding");
+
 // MXFP4: 32 values with one E8M0 scale (the byte is the fp32 exponent: d = 2^(e - 127), halved against the
 // doubled kvalues_mxfp4); byte j of qs holds value j (low nibble) and value j + 16 (high nibble).
 #define QI_MXFP4 (QK_MXFP4 / (4 * QR_MXFP4))
