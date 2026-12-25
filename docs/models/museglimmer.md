@@ -50,6 +50,27 @@ takes the format from the pack's tensor types ([model file](../model-file/musegl
 [precision](../precision/museglimmer.md#8-bit-packs)). It is closer to the BF16 model than the NVFP4 pack (mean KLD 0.0084
 against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-packs)).
 
+### Ternary packs (Loyal Puli 1.5)
+
+`tools/convert/convert.py --checkpoint LOYAL_PULI_DIR` builds a pack from LoyalAI/Loyal-Puli-1.5-30B, a
+`glimmer-ternary-v1` release of Muse Glimmer 1.5 30B whose text projections are ternary: 6.98 GB total, no vision tower
+and no drafter. All six projection matrices of every layer (query, attention gate, output, the three MLP projections) stay
+ternary as ggml type 144 (`TQ1_G`: 256 values in 58 bytes, 1.81 bpw — base-3 trits five to a byte in TQ1_0's digit order,
+a 2-bit gain index per 16 weights from {0.62, 0.86, 1.12, 1.48} and an 8-bit log scale per 128 weights,
+`2^((s - 128) / 24)`); the output head is ternary too, in a rotated basis. Each ternary matrix is stored as
+`diag(out_scale) · M · H512 · diag(in_scale)`: the graph scales the activation by the release's per-input-channel factor
+(`<name>.in_scale`), rotates it by the normalized 512-point Sylvester-Hadamard transform, multiplies the blocks and
+scales the rows by the release's per-row factor (`<name>.out_scale`). The key and value projections are Q8_0 and the
+embedding Q4_0, their rotation and per-input-channel factor baked in at conversion. The release is text only: no `v.*`
+tower, so `--vision` is not applicable and `--spec 0` applies.
+
+```sh
+bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vram-reserve-mib 128
+```
+
+The pack's `museglimmer.context_length` is the config's `max_position_embeddings` (1,048,576); the author tested 131,072.
+At 6.88 GiB of weights it leaves room for the nvfp4 KV pool to 450K on a 12 GB card.
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
