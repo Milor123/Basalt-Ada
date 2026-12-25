@@ -178,7 +178,13 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
         else if (ncols == 2) go(mmvq_multi_kernel<TY, 2>);
         else if (ncols <= 4) go(mmvq_multi_kernel<TY, 4>);
         else if (ncols <= 6 && g_nc6) go(mmvq_multi_kernel<TY, 6>);
-        else go(mmvq_multi_kernel<TY, 8>);   // 8 at a time past 8
+        else if constexpr (TY == 144) {
+            // a ternary pass decodes its block and reads its scales once for every column it takes, so wider passes
+            // amortize the decode; a column's arithmetic does not depend on the pass width (the same bits)
+            if (ncols <= 8) go(mmvq_multi_kernel<TY, 8>);
+            else if (ncols <= 16) go(mmvq_multi_kernel<TY, 16>);
+            else go(mmvq_multi_kernel<TY, 32>);
+        } else go(mmvq_multi_kernel<TY, 8>);   // 8 at a time past 8
     }
 }
 

@@ -701,11 +701,13 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
                  int n_in, int n_out, int ncols, void* stream) {
     // the types whose kernels take at most MAX_NCOLS columns run a wider call in tiles of MAX_NCOLS columns: a column's
     // dots are its own, so its bits do not depend on its tile (the weights come from L2 after the first)
+    // TQ1_G takes its columns through iq_mmvq's own column passes: a pass decodes the ternary block once for all its
+    // columns, and the call covers every column, so the tiling below would cut the decode short for no gain
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
-                       ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
+                       ggml_type != 21 && ggml_type != 22 && ggml_type != 29 && ggml_type != 144;
     if (tiled) {
         if (g_multi_exact && n_out > 0 && n_in > 0 &&
             weights && (reinterpret_cast<std::uintptr_t>(weights) % 4 == 0) &&
