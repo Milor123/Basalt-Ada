@@ -167,10 +167,11 @@ bool iq_mmvq_mma_available() { return mmvq_mma_sms() > 0; }
 long iq_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_relaxed); }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
-bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
+bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 2 || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
+        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);

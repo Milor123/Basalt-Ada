@@ -36,7 +36,7 @@ public:
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
-    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false, bool tq1g = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -83,7 +83,8 @@ private:
     void project_tap(int j, int rows, cudaStream_t st);
     size_t stage_bytes_ = 0;
     struct Carve;
-    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
+                bool tq1g = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -91,6 +92,7 @@ private:
     std::unique_ptr<prefill::mmq::Context> mmq_;
     float *gate_ = nullptr, *up_ = nullptr, *hidden_ = nullptr;
     void* q8_ = nullptr;
+    float* rot_ = nullptr;             // a TQ1_G product's rotated rows [C][n_ff]
     int32_t *ids_ = nullptr, *bounds_ = nullptr;
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;

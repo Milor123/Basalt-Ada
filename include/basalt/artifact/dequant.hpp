@@ -410,10 +410,10 @@ inline void dequantize_tq1_g(const uint8_t* block, float* out) {
     const uint8_t* s = block + 56;
     uint8_t u[256];
     for (int d = 0; d < 5; ++d) {
-        for (int j = 0; j < 32; ++j) u[32 * d + j] = (uint8_t)((((uint16_t)(qs[j] * kPow3[d])) * 3) >> 8);
-        for (int j = 0; j < 16; ++j) u[160 + 16 * d + j] = (uint8_t)((((uint16_t)(qs[32 + j] * kPow3[d])) * 3) >> 8);
+        for (int j = 0; j < 32; ++j) u[32 * d + j] = (uint8_t)((((uint16_t)(uint8_t)(qs[j] * kPow3[d])) * 3) >> 8);
+        for (int j = 0; j < 16; ++j) u[160 + 16 * d + j] = (uint8_t)((((uint16_t)(uint8_t)(qs[32 + j] * kPow3[d])) * 3) >> 8);
     }
-    for (int j = 0; j < 16; ++j) u[240 + j] = (uint8_t)((((uint16_t)(qh[j & 3] * kPow3[j >> 2])) * 3) >> 8);
+    for (int j = 0; j < 16; ++j) u[240 + j] = (uint8_t)((((uint16_t)(uint8_t)(qh[j & 3] * kPow3[j >> 2])) * 3) >> 8);
     for (int c = 0; c < 16; ++c) {
         const float a = kGain[(g[c >> 2] >> (2 * (c & 3))) & 3] * std::exp2((float)(s[c >> 3] - 128) / 24.0f);
         for (int j = 0; j < 16; ++j) out[16 * c + j] = (float)((int)u[16 * c + j] - 1) * a;

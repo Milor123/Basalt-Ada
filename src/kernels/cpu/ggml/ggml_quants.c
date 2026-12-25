@@ -1620,10 +1620,10 @@ void dequantize_row_tq1_g(const block_tq1_g * GGML_RESTRICT x, float * GGML_REST
     for (int64_t i = 0; i < nb; i++) {
         uint8_t u[QK_TQ1_G];
         for (int d = 0; d < 5; ++d) {
-            for (int j = 0; j < 32; ++j) u[32 * d + j] = (uint8_t) ((((uint16_t) (x[i].qs[j] * pow3[d])) * 3) >> 8);
-            for (int j = 0; j < 16; ++j) u[160 + 16 * d + j] = (uint8_t) ((((uint16_t) (x[i].qs[32 + j] * pow3[d])) * 3) >> 8);
+            for (int j = 0; j < 32; ++j) u[32 * d + j] = (uint8_t) ((((uint16_t) (uint8_t) (x[i].qs[j] * pow3[d])) * 3) >> 8);
+            for (int j = 0; j < 16; ++j) u[160 + 16 * d + j] = (uint8_t) ((((uint16_t) (uint8_t) (x[i].qs[32 + j] * pow3[d])) * 3) >> 8);
         }
-        for (int j = 0; j < 16; ++j) u[240 + j] = (uint8_t) ((((uint16_t) (x[i].qh[j & 3] * pow3[j >> 2])) * 3) >> 8);
+        for (int j = 0; j < 16; ++j) u[240 + j] = (uint8_t) ((((uint16_t) (uint8_t) (x[i].qh[j & 3] * pow3[j >> 2])) * 3) >> 8);
         float * yb = y + i * QK_TQ1_G;
         for (int c = 0; c < 16; ++c) {
             const float a = kTq1Gain[(x[i].g[c >> 2] >> (2 * (c & 3))) & 3] * tq1_g_scale(x[i].s[c >> 3]);

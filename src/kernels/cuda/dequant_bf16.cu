@@ -54,12 +54,12 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             uint8_t d16[16];
             if (c < 10) {
                 const uint8_t p3 = pow3[c >> 1];
-                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (b[16 * (c & 1) + j] * p3)) * 3) >> 8);
+                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (uint8_t) (b[16 * (c & 1) + j] * p3)) * 3) >> 8);
             } else if (c < 15) {
                 const uint8_t p3 = pow3[c - 10];
-                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (b[32 + j] * p3)) * 3) >> 8);
+                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (uint8_t) (b[32 + j] * p3)) * 3) >> 8);
             } else {
-                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (b[48 + (j & 3)] * pow3[j >> 2])) * 3) >> 8);
+                for (int j = 0; j < 16; ++j) d16[j] = (uint8_t) ((((uint16_t) (uint8_t) (b[48 + (j & 3)] * pow3[j >> 2])) * 3) >> 8);
             }
             const float a = gain[(b[52 + (c >> 2)] >> (2 * (c & 3))) & 3] *
                             exp2f((float) ((int) b[56 + (c >> 3)] - 128) * (1.0f / 24.0f));

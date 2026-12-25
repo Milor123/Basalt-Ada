@@ -947,6 +947,12 @@ def main():
             import checkpoint_gemma4 as G
             G.build(a, Job, fingerprint, die)
             return
+        if (Path(a.checkpoint) / "pack.json").is_file() and (Path(a.checkpoint) / "scales.st").is_file():
+            if a.head or a.dflash2 or a.drafter:
+                ap.error("a Loyal Puli --checkpoint takes only --out, --name and --force")
+            import checkpoint_loyalpuli as LP
+            LP.build(a, Job, fingerprint, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
                 ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")

@@ -6,7 +6,8 @@ target_link_libraries(museglimmer_stq_mxfp8 PUBLIC ${_gpu_runtime_target})
 add_library(museglimmer_kernels STATIC src/models/museglimmer/kernels/attn.cu src/models/museglimmer/kernels/attn_mma.cu
   src/models/museglimmer/kernels/attn_prompt.cu src/models/museglimmer/kernels/glue.cu
   src/models/museglimmer/kernels/stq_dense.cu src/models/museglimmer/kernels/stq_dense_ws.cu
-  src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/prompt_i8.cu)
+  src/models/museglimmer/kernels/stq_prompt.cu src/models/museglimmer/kernels/prompt_i8.cu
+  src/models/museglimmer/kernels/tq1g.cu)
 set_target_properties(museglimmer_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(museglimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(museglimmer_kernels PUBLIC museglimmer_stq_mxfp8 prefill_i8 ${_gpu_runtime_target})
@@ -90,6 +91,11 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_mx8_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_mx8_parity COMMAND museglimmer_mx8_parity)
   set_tests_properties(museglimmer_mx8_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the Loyal Puli 1.5 ternary graph: the TQ1_G block dot and the 512-point rotation against host references (GPU)
+  add_executable(museglimmer_tq1g_parity tests/models/museglimmer/tq1g_parity.cu)
+  target_link_libraries(museglimmer_tq1g_parity PRIVATE museglimmer_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_tq1g_parity COMMAND museglimmer_tq1g_parity)
+  set_tests_properties(museglimmer_tq1g_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the NVFP4 KV cache's format, decode and prompt readers against references (GPU, synthetic)
   add_executable(museglimmer_kv_nvfp4_parity tests/models/museglimmer/kv_nvfp4_parity.cu)
   target_link_libraries(museglimmer_kv_nvfp4_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})

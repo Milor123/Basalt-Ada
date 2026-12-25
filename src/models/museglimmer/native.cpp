@@ -22,26 +22,42 @@ const void* pack(const void* act, int64_t K, int rows, float* tmp, cudaStream_t 
     return q;
 }
 
+// A TQ1_G matrix's activation: the bf16 rows scaled by in_scale and rotated by the 512-point Hadamard transform,
+// then rounded to q8_1 (the same two buffers as pack, `tmp` K * rows floats then the blocks).
+const void* pack_tq1g(const Mat& m, const void* act, int rows, float* tmp, cudaStream_t st) {
+    tq1g_rot(act, true, m.in_scale, tmp, (int) m.K, rows, st);
+    void* q = tmp + m.K * rows;
+    bk::quantize_q8_1_rows(tmp, rows, m.K, q, st);
+    return q;
+}
+
 void product(const Mat& m, const void* q, float* y, int rows, cudaStream_t st) {
     if (bk::native_mmvq_supported(m.type))
         bk::native_mmvq(m.type, m.w, q, y, (int) m.K, (int) m.rows, rows, st);
     else
         bk::iq_mmvq(m.type, m.w, q, y, (int) m.K, (int) m.rows, rows, st);
+    if (m.tq1g()) tq1g_row_scale(y, m.out_scale, (int) m.rows, (int) m.rows, rows, st);
     if (m.gguf_scale != 1.0f) bk::scale_inplace(y, m.rows * rows, m.gguf_scale, st);
 }
 }  // namespace
 
 void native_product(const Mat& m, const void* act, float* y, int rows, const bk::wgemm::Workspace& ws, cudaStream_t st) {
-    product(m, pack(act, m.K, rows, ws.partial, st), y, rows, st);
+    product(m, m.tq1g() ? pack_tq1g(m, act, rows, ws.partial, st) : pack(act, m.K, rows, ws.partial, st), y, rows, st);
 }
 
 void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, float* y, int rows,
                    const bk::wgemm::Workspace& ws, cudaStream_t st) {
     float* g = ws.partial;
     float* u = g + gate.rows * rows;
-    const void* q = pack(act, gate.K, rows, u + gate.rows * rows, st);
-    product(gate, q, g, rows, st);
-    product(up, q, u, rows, st);
+    // a TQ1_G gate and up each carry their own per-input-channel scale and rotation: their q8_1 activations differ,
+    // so each takes its own (scratch past the two products' sums: the rotation's fp32 rows, then the blocks)
+    float* scratch = u + up.rows * rows;
+    const bool tq = gate.tq1g() || up.tq1g();
+    const void* qg = gate.tq1g() ? pack_tq1g(gate, act, rows, scratch, st) : pack(act, gate.K, rows, scratch, st);
+    product(gate, qg, g, rows, st);
+    const void* qu = up.tq1g() ? pack_tq1g(up, act, rows, scratch, st) : qg;
+    product(up, qu, u, rows, st);
+    (void) tq;
     if (bf16) bk::swiglu_bf16(g, u, bf16, rows, gate.rows, gate.rows, st);
     else bk::swiglu_scaled(g, u, nullptr, nullptr, y, rows, gate.rows, gate.rows, st);
 }

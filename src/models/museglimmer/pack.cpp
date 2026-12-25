@@ -146,6 +146,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
     }
+    bool tq1g = false;
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;
@@ -199,8 +200,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             p.has_stq = true;
         }
         r.offset = sec->offset + t.get("offset")->u64();
+        if (r.type == 144) tq1g = true;
         p.tensors.emplace(name, std::move(r));
     }
+    p.geo.tq1g = tq1g;
     if (!text_table(p, err)) {
         err = path + ": " + err;
         return false;

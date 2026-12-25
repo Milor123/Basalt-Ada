@@ -29,6 +29,7 @@ struct Geometry {
     int image_token = -1;
     int64_t context_length = 0;
     bool hierarchical = false;   // opt-in --kv zha on global layers
+    bool tq1g = false;           ///< a Loyal Puli 1.5 ternary pack: TQ1_G matrices the graph rotates
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
 

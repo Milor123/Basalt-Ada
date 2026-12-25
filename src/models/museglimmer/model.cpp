@@ -41,6 +41,7 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeQ2_0 = 42;
 constexpr int kTypeNvfp4Planes = 45;
+constexpr int kTypeTq1G = 144;
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8, nvfp4 or zha)
 KvType kv_type_of(const std::string& kv) {
@@ -223,6 +224,31 @@ float* MuseGlimmerModel::norm(const std::string& name, bool centered, std::strin
     return p;
 }
 
+// A TQ1_G matrix's per-channel or per-row scale: F32 [n] read to the card (the graph's in_scale / out_scale).
+bool MuseGlimmerModel::load_scale(const std::string& name, int64_t n, core::LoadPlan& reads, int file, const float*& out,
+                                  std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    if (!t || t->type != kTypeF32 || t->bytes != (uint64_t) n * 4) {
+        err = name + (t ? " is not F32 [" + std::to_string(n) + "]" : " is missing");
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = load_dev_;
+    reads.add(it);
+    weight_bytes_ += t->bytes;
+    out = static_cast<const float*>(p);
+    return true;
+}
+
 float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != 4) {
@@ -262,12 +288,12 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
             }
         }
         const bool ok = draft ? (ty == 2 || ty == 8 || ty == 12 || ty == 13 || ty == 14 || ty == kTypeBF16)
-                              : ((ty >= 6 && ty <= 8) || (ty >= 10 && ty <= 14) || (ty >= 16 && ty <= 23) ||
-                                 ty == 29 || ty == kTypeBF16 || ty == 40 || ty == kTypeQ2_0);
+                              : (ty == 2 || (ty >= 6 && ty <= 8) || (ty >= 10 && ty <= 14) || (ty >= 16 && ty <= 23) ||
+                                 ty == 29 || ty == kTypeBF16 || ty == 40 || ty == kTypeQ2_0 || ty == kTypeTq1G);
         const uint64_t rb = ty == 2 ? bk::native_mmvq_weight_bytes(ty, (int) K, 1) : bk::iq_row_bytes(ty, K);
         if (!ok || K <= 0 || K % 256 || rows <= 0 || !rb || t->bytes != rb * rows || t->shape.size() != 2 ||
             t->shape[0] != (uint64_t) K || t->shape[1] != (uint64_t) rows ||
-            (!draft && !embed && name != "output" && ty != kTypeBF16 && !prefill::mmq::fits(ty, rows))) {
+            (!draft && !embed && name != "output" && ty != kTypeBF16 && ty != kTypeTq1G && !prefill::mmq::fits(ty, rows))) {
             err = "missing, invalid or unsupported GGUF matrix " + name;
             return false;
         }
@@ -304,6 +330,13 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.K = K;
     if (!host) weight_bytes_ += t->bytes;
     m.type = t->type;
+    if (m.type == kTypeTq1G) {
+        // a TQ1_G matrix's per-input-channel and per-row scales (the rotation's graph factors), F32 [K] and [rows]
+        if (!load_scale(name + ".in_scale", K, reads, file, m.in_scale, err) ||
+            !load_scale(name + ".out_scale", rows, reads, file, m.out_scale, err))
+            return false;
+        return true;
+    }
     if (m.native()) return true;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
@@ -652,7 +685,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           "the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8) / (double) kGiB);
+                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8, g.tq1g) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -724,7 +757,7 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
         const uint64_t region = vis_.region_bytes();
         const int64_t stage_cells = kv_ != KvType::F16 ? ctx_ : 0;
         const uint64_t cached =
-            place_vision_copies(vision_copies_, PromptPath::bytes(geo(), has_drafter(), pack_.has_stq, stage_cells, pack_.mx8), region);
+            place_vision_copies(vision_copies_, PromptPath::bytes(geo(), has_drafter(), pack_.has_stq, stage_cells, pack_.mx8, pack_.geo.tq1g), region);
         if (cached) {
             shared_region_ = static_cast<uint8_t*>(device_buf(region));
             if (shared_region_) {
@@ -886,7 +919,7 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
     const uint64_t region = vision::region_bytes(vg);
-    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells, pack.mx8);
+    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells, pack.mx8, pack.geo.tq1g);
     return region > lent ? region - lent : 0;
 }
 

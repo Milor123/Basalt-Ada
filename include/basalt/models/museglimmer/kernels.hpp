@@ -232,4 +232,13 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
+// ---- the Loyal Puli 1.5 ternary graph (tq1g.cu) ---------------------------------------------------------------------
+/// The activation a TQ1_G product reads: out[r][i] = (in_scale * x)[r][i], rotated by the normalized 512-point
+/// Sylvester-Hadamard transform over each 512-value block of the row (K a multiple of 512).  `x_bf16`: x is bf16 rows
+/// (the window GEMM's `act`), else fp32 rows.
+void tq1g_rot(const void* x, bool x_bf16, const float* in_scale, float* out, int K, int rows, void* stream);
+/// y[t][r] *= out_scale[r] for r < rows, t < cols (y is [cols][ld] row-major): the per-row factor after a TQ1_G
+/// product.
+void tq1g_row_scale(float* y, const float* out_scale, int rows, int ld, int cols, void* stream);
+
 }  // namespace basalt::models::museglimmer

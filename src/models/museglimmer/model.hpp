@@ -51,7 +51,12 @@ struct Mat {
     int64_t rows = 0, K = 0;
     int type = 45;
     float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
+    /// A Loyal Puli 1.5 ternary matrix (TQ1_G, type 144): the activation is scaled by `in_scale` and rotated by the
+    /// 512-point Hadamard transform before the product, and the product's rows scaled by `out_scale` (kernels/tq1g.cu).
+    const float* in_scale = nullptr;
+    const float* out_scale = nullptr;
     bool native() const { return type != 45; }
+    bool tq1g() const { return type == 144; }
 };
 
 // A fixed address for each cached projection, including across replays of captured graphs.
@@ -153,6 +158,7 @@ private:
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
     bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+    bool load_scale(const std::string& name, int64_t n, core::LoadPlan& reads, int file, const float*& out, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);

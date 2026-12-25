@@ -35,21 +35,21 @@ __device__ __forceinline__ void tq1_g_chunk(const block_tq1_g* b, int c, int (&w
         const uint8_t p = kPow3[c >> 1];
         const uint8_t* q = b->qs + 16 * (c & 1);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (q[j] * p) * 3) >> 8);
+        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (uint8_t) (q[j] * p) * 3) >> 8);
     } else if (c < 15) {
         const uint8_t p = kPow3[c - 10];
         const uint8_t* q = b->qs + 32;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (q[j] * p) * 3) >> 8);
+        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (uint8_t) (q[j] * p) * 3) >> 8);
     } else {
 #pragma unroll
-        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (b->qh[j & 3] * kPow3[j >> 2]) * 3) >> 8);
+        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (uint8_t) (b->qh[j & 3] * kPow3[j >> 2]) * 3) >> 8);
     }
-    // digit 0, 1, 2 -> trit -1, 0, +1 (int8 bytes of a word)
+    // digit 0, 1, 2 -> trit -1, 0, +1 as int8 bytes of a word (each byte masked: a -1 keeps its 0xFF to its byte)
 #pragma unroll
     for (int k = 0; k < 4; ++k)
-        w[k] = ((int) u[4 * k + 0] - 1) | (((int) u[4 * k + 1] - 1) << 8) | (((int) u[4 * k + 2] - 1) << 16) |
-               (((int) u[4 * k + 3] - 1) << 24);
+        w[k] = (((int) u[4 * k + 0] - 1) & 0xFF) | ((((int) u[4 * k + 1] - 1) & 0xFF) << 8) |
+               ((((int) u[4 * k + 2] - 1) & 0xFF) << 16) | ((((int) u[4 * k + 3] - 1) & 0xFF) << 24);
 }
 
 // A chunk's dot with its 16 int8 activations: the trits are dp4a operands (0 stays 0, +-1 stays +-1).
