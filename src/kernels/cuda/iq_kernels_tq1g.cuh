@@ -28,28 +28,43 @@ __device__ __forceinline__ float tq1_g_scale(int s) { return exp2f((float) (s - 
 // n = 0..4; qs[32 + j] (j 0..15) those of weights 160 + 16 n + j; qh[j] (j 0..3) those of weights 240 + 4 n + j.
 // So chunks 0..9 are digits 0..4 of qs[16 (c % 2) + j]; chunks 10..14 digits 0..4 of qs[32 + j]; chunk 15 the digits
 // of qh[j % 4].
+//
+// Four digits at one level are one word's worth: the four bytes are split into the two 16-bit lanes of a uint32 (odd
+// bytes shifted down), each lane multiplied by the level and by 3 without leaving its 16 bits (255 * 81 * 3 = 61965),
+// shifted down and gathered back in order by __byte_perm.  Then +0x7F and flip the top bit maps 0, 1, 2 to -1, 0, +1
+// in every byte at once (t + 127 never carries out of its byte).  Same trits, same words, as the per-byte form.
+__device__ __forceinline__ int tq1_g_digit_word(uint32_t q, int p) {
+    constexpr uint32_t kEven = 0x00FF00FFu;
+    const uint32_t lo = (((((q & kEven) * (uint32_t) p) & kEven) * 3u) >> 8) & kEven;
+    const uint32_t hi = ((((((q >> 8) & kEven) * (uint32_t) p) & kEven) * 3u) >> 8) & kEven;
+    const uint32_t d = (uint32_t) __byte_perm(lo, hi, 0x6240);   // four base-3 digits, one a byte
+    return (int) ((d + 0x7F7F7F7Fu) ^ 0x80808080u);
+}
+
+// Four consecutive bytes as a word.  The 58-byte blocks are 2-byte aligned (58 is even, and so is every block offset),
+// so the 16 bytes of a chunk are read as eight 16-bit loads rather than sixteen byte loads: the same bytes, half the
+// load instructions of the byte-wise form.
+__device__ __forceinline__ uint32_t tq1_g_word(const uint16_t* q0, const uint16_t* q1) {
+    return (uint32_t) *q0 | ((uint32_t) *q1 << 16);
+}
+
+// The 16 bytes at `q` as the four words w[0..3] of four trits each.
+__device__ __forceinline__ void tq1_g_chunk_words(const uint16_t* __restrict__ q, int p, int (&w)[4]) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w[k] = tq1_g_digit_word(tq1_g_word(q + 2 * k, q + 2 * k + 1), p);
+}
+
 __device__ __forceinline__ void tq1_g_chunk(const block_tq1_g* b, int c, int (&w)[4]) {
     static constexpr uint8_t kPow3[5] = {1, 3, 9, 27, 81};
-    uint8_t u[16];
     if (c < 10) {
-        const uint8_t p = kPow3[c >> 1];
-        const uint8_t* q = b->qs + 16 * (c & 1);
-#pragma unroll
-        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (uint8_t) (q[j] * p) * 3) >> 8);
+        tq1_g_chunk_words(reinterpret_cast<const uint16_t*>(b->qs + 16 * (c & 1)), kPow3[c >> 1], w);
     } else if (c < 15) {
-        const uint8_t p = kPow3[c - 10];
-        const uint8_t* q = b->qs + 32;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (uint8_t) (q[j] * p) * 3) >> 8);
+        tq1_g_chunk_words(reinterpret_cast<const uint16_t*>(b->qs + 32), kPow3[c - 10], w);
     } else {
+        const uint32_t qh = tq1_g_word(reinterpret_cast<const uint16_t*>(b->qh), reinterpret_cast<const uint16_t*>(b->qh) + 1);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) u[j] = (uint8_t) (((uint16_t) (uint8_t) (b->qh[j & 3] * kPow3[j >> 2]) * 3) >> 8);
+        for (int k = 0; k < 4; ++k) w[k] = tq1_g_digit_word(qh, kPow3[k]);
     }
-    // digit 0, 1, 2 -> trit -1, 0, +1 as int8 bytes of a word (each byte masked: a -1 keeps its 0xFF to its byte)
-#pragma unroll
-    for (int k = 0; k < 4; ++k)
-        w[k] = (((int) u[4 * k + 0] - 1) & 0xFF) | ((((int) u[4 * k + 1] - 1) & 0xFF) << 8) |
-               ((((int) u[4 * k + 2] - 1) & 0xFF) << 16) | ((((int) u[4 * k + 3] - 1) & 0xFF) << 24);
 }
 
 // A chunk's dot with its 16 int8 activations: the trits are dp4a operands (0 stays 0, +-1 stays +-1).
