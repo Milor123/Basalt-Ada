@@ -13,6 +13,8 @@ from model_file import ModelFile, Stream
 
 TEXT = {6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 40, 42}
 DRAFT = {2, 8, 12, 13, 14, 30}
+# the types Source.values widens to float32 beyond F32, F16 and BF16: ggufq's dequantizers
+WIDEN = {2, 3, 6, 7, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29}
 A = "museglimmer."
 
 
@@ -55,7 +57,7 @@ class Source:
             return x.view('<f2').astype('<f4')
         if t.type_id == 30:
             return (x.view('<u2').astype('<u4') << 16).view('<f4')
-        check(t.type_id in DRAFT | {3}, f"{t.name}: cannot widen {t.type_name}")
+        check(t.type_id in WIDEN, f"{t.name}: cannot widen {t.type_name}")
         return ggufq.dequantize(x.reshape(-1, t.expected_bytes() // (t.elements // t.shape[0])),
                                 ggufq.GGMLQuantizationType(t.type_id)).reshape(-1)
 
@@ -173,48 +175,15 @@ class Plan:
                 self.small(src, b+key, "dflash."+b+key, 128)
 
 
-    def vision(self, src):
-        k = src.kv
+    def vision(self, src, quant=None):
+        """The vision tower's tensors from a clip mmproj GGUF: layer matrices MXFP8 (type 46) by default,
+        checkpoint_museglimmer_vision.gguf_tower's layout; `quant` "bf16" keeps the BF16 tower."""
+        import checkpoint_museglimmer_vision as MV
         self.sources.append(src)
-        W, F = 1536, 8960
-        check(k["clip.vision.projector_type"] == "muse-glimmer-1.5" and
-              [k["clip.vision."+n] for n in ("embedding_length", "feed_forward_length", "attention.head_count",
-               "block_count", "patch_size", "spatial_merge_size", "projection_dim")] == [W, F, 16, 50, 14, 2, 6656],
-              "expected the Muse Glimmer 1.5 vision tower")
-        v = {"block_count": 50, "embedding_length": W, "feed_forward_length": F, "attention.head_count": 16,
-             "attention.layer_norm_epsilon": k["clip.vision.attention.layer_norm_epsilon"],
-             "full_attention_pattern": [(i+1) % 4 == 0 or i == 49 for i in range(50)], "patch_size": 14,
-             "merge_size": 2, "temporal_patch_size": 2, "position_grid": 32, "rope.freq_base": 10000.,
-             "projector_hidden_size": 4096, "max_image_tokens": 4096, "max_video_frame_tokens": 256,
-             "video_fps": 2., "video_max_frames": 600, "video_compression_ratio": 4, "bf16": True}
+        items, v = MV.gguf_tower(src, quant or "mxfp8")
         self.kv.update({A+"vision."+key: val for key, val in v.items()})
-        patches = [src.need("v.patch_embd.weight"+suffix, 14, 14, 3, W) for suffix in ("", ".1")]
-        self.add("v.patch_embd", "BF16", 30, [1176, W], 1176*W*2,
-                 lambda: bf16(np.stack([src.values(t).reshape(W, -1) for t in patches], axis=1)), "temporal_slabs")
-        self.small(src, "v.position_embd.weight", "v.position_embd", W, 1024)
-        for i, (key, cols, rows) in enumerate((("adapter_fc1", 6144, 4096), ("adapter_fc2", 4096, 4096),
-                                              ("projection", 4096, 6656))):
-            self.small(src, f"mm.{i}.weight", "v."+key, cols, rows)
-        for p in ("pre", "post"):
-            for s in ("weight", "bias"):
-                self.small(src, f"v.{p}_ln.{s}", f"v.ln_{p}.{s}", W)
-
-        def qkv(tensors):
-            q, k, v = [src.values(t).reshape(W, -1) for t in tensors]
-            return bf16(np.concatenate([neox(q, 96), neox(k, 96), v]))
-
-        for i in range(50):
-            b = f"v.blk.{i}."
-            for s in ("weight", "bias"):
-                for n in ("ln1.", "ln2."):
-                    self.small(src, b+n+s, b+n+s, W)
-                shape = [W, W] if s == "weight" else [W]
-                ts = [src.need(b+"attn_"+n+"."+s, *shape) for n in "qkv"]
-                self.add(b+"attn_qkv."+s, "BF16", 30, shape[:-1]+[3*W], 6*ts[0].elements,
-                         lambda ts=ts: qkv(ts), "rotary_rows")
-            for n, cols, rows in (("attn_out", W, W), ("ffn_up", W, F), ("ffn_down", F, W)):
-                self.small(src, b+n+".weight", b+n+".weight", cols, rows)
-                self.small(src, b+n+".bias", b+n+".bias", rows)
+        for name, ty, ne, size, fn, how in items:
+            self.items.append((name, ty, MV.TYPE_ID[ty], ne, size, lambda fn=fn, size=size: Stream(size, fn()), how))
 
 
 def verify(path, plan):
@@ -252,7 +221,7 @@ def build(a, Job, fingerprint, die):
         if a.drafter:
             plan.drafter(Source(a.drafter, "dflash"))
         if a.mmproj:
-            plan.vision(Source(a.mmproj, "clip"))
+            plan.vision(Source(a.mmproj, "clip"), getattr(a, "vision_quant", None))
         sources = [{"path": s.path.name, "size": s.path.stat().st_size,
                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(s.path)} for s in plan.sources]
         meta = {"format": "basalt", "version": 2, "name": name, "arch": "museglimmer",

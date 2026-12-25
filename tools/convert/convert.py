@@ -735,8 +735,11 @@ def main():
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
-    ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
-                    "vision tower the 8-bit pack carries, byte for byte")
+    ap.add_argument("--vision-from", metavar="DIR|FILE", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release "
+                    "whose vision tower the 8-bit pack carries, byte for byte; with a Loyal Puli --checkpoint: a Muse "
+                    "Glimmer 1.5 clip mmproj GGUF the pack's vision tower is converted from")
+    ap.add_argument("--vision-quant", choices=("mxfp8", "bf16"), help="a Muse Glimmer vision tower's layer matrices as "
+                    "MXFP8 (default: type 46 codes with a power-of-two scale per 32 values) or BF16 (the unquantized tower)")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -753,10 +756,18 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
-    if a.vision_from and not Path(a.vision_from).is_dir():
+    if a.vision_from and not Path(a.vision_from).exists():
         ap.error(f"missing input: {a.vision_from}")
-    if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
-        ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
+    loyal = bool(a.checkpoint and (Path(a.checkpoint) / "pack.json").is_file() and (Path(a.checkpoint) / "scales.st").is_file())
+    if a.vision_from and not (a.checkpoint and (checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
+                                                or (loyal and Path(a.vision_from).is_file()))):
+        ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint; --vision-from FILE (a clip mmproj GGUF) "
+                 "goes with a Loyal Puli --checkpoint")
+    glimmer_gguf = bool(a.gguf and a.mmproj and len(a.gguf) == 1 and Path(a.gguf[0]).is_file() and
+                        source_architecture(Path(a.gguf[0])) == "muse-glimmer")
+    if a.vision_quant and not ((loyal and a.vision_from) or glimmer_gguf):
+        ap.error("--vision-quant goes with a Muse Glimmer vision tower: a Loyal Puli --checkpoint and --vision-from FILE, "
+                 "or a muse-glimmer --gguf and --mmproj")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
@@ -949,7 +960,9 @@ def main():
             return
         if (Path(a.checkpoint) / "pack.json").is_file() and (Path(a.checkpoint) / "scales.st").is_file():
             if a.head or a.dflash2:
-                ap.error("a Loyal Puli --checkpoint takes only --out, --drafter, --name and --force")
+                ap.error("a Loyal Puli --checkpoint takes only --out, --drafter, --vision-from, --vision-quant, --name and --force")
+            if a.vision_quant and not a.vision_from:
+                ap.error("--vision-quant needs --vision-from FILE")
             import checkpoint_loyalpuli as LP
             LP.build(a, Job, fingerprint, die)
             return

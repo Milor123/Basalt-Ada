@@ -224,6 +224,177 @@ def record(vck, fingerprint) -> dict:
                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in vck.shards]}
 
 
+def scale_tiles(sc: np.ndarray) -> np.ndarray:
+    """UE4M3 scales [rows, K/16] (rows in 128s) -> the NVFP4_PLANES scale tiles: per 128 rows and 4 groups a 512-byte tile
+    (tiles row-block major), byte (r % 32) * 16 + ((r % 128) // 32) * 4 + g % 4 (include/basalt/kernels/nvfp4_planes.hpp)."""
+    rows, groups = sc.shape
+    return np.ascontiguousarray(sc.reshape(rows // 128, 4, 32, groups // 4, 4).transpose(0, 3, 2, 1, 4)).reshape(-1)
+
+
+# ------------------------------------------------------------------ the tower from a clip GGUF (llama.cpp's mmproj)
+
+# The tower the engine runs: 50 layers of a 1,536-wide ViT with an 8,960-wide MLP, 16 heads of 96, 14-pixel patches merged
+# 2 x 2 over two frames, a 32 x 32 position table, a 4,096-wide adapter and the projection to the text width.
+TWR = {"layers": 50, "width": 1536, "ff": 8960, "heads": 16, "proj": 4096, "text": 6656, "grid": 32,
+       "patch": 14, "merge": 2, "temporal": 2, "head_dim": 96}
+TOWER_QUANTS = ("mxfp8", "bf16")
+TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": MXFP8}
+
+
+def neox(x: np.ndarray, hd: int) -> np.ndarray:
+    """llama.cpp interleaves rotary pairs (row i of a head beside row i + hd / 2); the release keeps the two halves: row
+    2 i is row i and row 2 i + 1 is row hd / 2 + i, over the last axis of a stack of rows (and of a vector)."""
+    if x.ndim == 1:
+        return x.reshape(-1, hd // 2, 2).swapaxes(1, 2).reshape(-1)
+    return x.reshape(-1, hd // 2, 2, *x.shape[1:]).swapaxes(1, 2).reshape(x.shape)
+
+
+def bf16_bytes(x: np.ndarray) -> bytes:
+    """float32 values -> BF16 bits, to nearest with ties to even."""
+    u = np.ascontiguousarray(x, dtype="<f4").view("<u4")
+    return ((u + 0x7fff + ((u >> 16) & 1)) >> 16).astype("<u2").tobytes()
+
+
+def gguf_kv(k: dict, shape: dict = TWR) -> dict:
+    """The tower's museglimmer.vision.* keys from a clip GGUF's metadata (`k`: the projector's `clip.vision.*`)."""
+    S_ = shape
+    W, F = S_["width"], S_["ff"]
+    got = [k.get("clip.vision." + n) for n in ("embedding_length", "feed_forward_length", "attention.head_count",
+                                               "block_count", "patch_size", "spatial_merge_size", "projection_dim")]
+    if k.get("clip.vision.projector_type") != "muse-glimmer-1.5" or got != [W, F, S_["heads"], S_["layers"],
+                                                                             S_["patch"], S_["merge"], S_["text"]]:
+        raise S.ConvertError("expected the Muse Glimmer 1.5 vision tower (clip.vision.projector_type muse-glimmer-1.5, "
+                             f"embedding {W}, feed forward {F}, {S_['heads']} heads, {S_['layers']} layers, "
+                             f"{S_['patch']}-pixel patches merged 2 x 2, projection {S_['text']}); got {got}")
+    return {"block_count": S_["layers"], "embedding_length": W, "feed_forward_length": F,
+            "attention.head_count": S_["heads"],
+            "attention.layer_norm_epsilon": k["clip.vision.attention.layer_norm_epsilon"],
+            "full_attention_pattern": [(i + 1) % 4 == 0 or i == S_["layers"] - 1 for i in range(S_["layers"])],
+            "patch_size": S_["patch"], "merge_size": S_["merge"], "temporal_patch_size": S_["temporal"],
+            "position_grid": S_["grid"], "rope.freq_base": 10000., "projector_hidden_size": S_["proj"],
+            "max_image_tokens": 4096, "max_video_frame_tokens": 256, "video_fps": 2., "video_max_frames": 600,
+            "video_compression_ratio": 4}
+
+
+def _matrix_bytes(type_name: str, rows: int, K: int) -> int:
+    if type_name == "BF16":
+        return rows * K * 2
+    if type_name == "MXFP8":
+        return rows * (K // 128) * 132
+    if type_name == "NVFP4_PLANES":
+        return rows * K // 64 * 36
+    raise S.ConvertError(f"vision tower matrix type {type_name}")
+
+
+def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple], dict]:
+    """The tower's pack tensors and metadata from a clip GGUF source (`src`: `.kv`, `.need(name, *shape)`, `.values(t)` as
+    float32 in the GGUF's order), in the layout the engine reads (`add`'s tower) unless `quant` is "bf16":
+
+      mxfp8   v.blk.L.attn_qkv, attn_out and ffn_down as MXFP8 (type 46: per 32 values the smallest power-of-two UE8M0
+              scale that brings their largest magnitude within E4M3's 448, the codes to nearest even; per 128 values
+              the four scale bytes then the 128 codes); v.blk.L.ffn_up as NVFP4_PLANES (type 45) with its tensor scale
+              `v.blk.L.ffn_up.scale` (checkpoint_qwen35.fp4q_rows' rounding), the one layer product the encoder reads
+              as NVFP4
+      bf16    every tensor BF16, `museglimmer.vision.bf16` set (the engine's BF16 tower, about 3.6 GiB)
+
+    The small tensors (patch and position embeddings, norms, biases, adapter, projection) are BF16 in every mode. The
+    projector keeps llama.cpp's interleaved rotary rows (per head of 96) and one 14 x 14 x 3 patch slab per frame: both
+    are put back in the release's order. Each item is (name, type, ne, bytes, fn, how); `fn` yields the tensor's bytes
+    in chunks and reads the source only when called."""
+    if quant not in TOWER_QUANTS:
+        raise S.ConvertError(f"vision quant {quant!r}: expected one of {', '.join(TOWER_QUANTS)}")
+    import checkpoint_qwen35 as Q35
+    import fp8_fp4_codecs as F8
+    kv = gguf_kv(src.kv, shape)
+    if quant == "bf16":
+        kv["bf16"] = True
+    W, F, P, E, G, PT = shape["width"], shape["ff"], shape["proj"], shape["text"], shape["grid"], shape["patch"]
+    items: list[tuple] = []
+
+    def add(name, ty, ne, size, fn, how):
+        items.append((name, ty, [int(n) for n in ne], int(size), fn, how))
+
+    def values(key, *shape_):
+        return np.asarray(src.values(src.need(key, *shape_)), dtype=np.float32)
+
+    def small(name, key, *shape_):
+        add(name, "BF16", shape_, 2 * int(np.prod(shape_)),
+            lambda t=src.need(key, *shape_): iter((bf16_bytes(src.values(t)),)), "to_bf16")
+
+    def product(name, x, cols, rows, ty, how):
+        """A layer matrix `x` ([rows][cols] float32) as `name` in type `ty`: mxfp8, nvfp4 or bf16."""
+        if ty == "bf16":
+            add(name, "BF16", [cols, rows], _matrix_bytes("BF16", rows, cols), lambda x=x: iter((bf16_bytes(x),)), how)
+            return
+        if ty == "mxfp8":
+            def chunks():
+                for r0 in range(0, rows, 1024):
+                    yield F8.mxfp8_scaled(x[r0:r0 + 1024], None)
+            add(name, "MXFP8", [cols, rows], _matrix_bytes("MXFP8", rows, cols), chunks, how)
+            return
+        if rows % 128:
+            raise S.ConvertError(f"{name}: {rows} rows is not a whole number of 128-row NVFP4 tiles")
+        s2 = Q35.fp4q_global(float(np.abs(x).max()))
+
+        def nv4():
+            scales = []
+            for r0 in range(0, rows, 128):
+                codes, sc = Q35.fp4q_rows(x[r0:r0 + 128], s2)
+                scales.append(sc)
+                yield codes.tobytes()
+            yield scale_tiles(np.concatenate(scales)).tobytes()
+        add(name, "NVFP4_PLANES", [cols, rows], _matrix_bytes("NVFP4_PLANES", rows, cols), nv4, how)
+        add(name.removesuffix(".weight") + ".scale", "F32", [1], 4,
+            lambda s2=s2: iter((np.float32(s2).tobytes(),)), "weight_scale_2")
+
+    def attn_qkv(b):
+        """q, k and v rows stacked (q and k in the release's rotary order)."""
+        ts = [values(b + "attn_" + n + ".weight", W, W).reshape(W, W) for n in ("q", "k", "v")]
+        product(b + "attn_qkv.weight",
+                np.concatenate([neox(ts[0], shape["head_dim"]), neox(ts[1], shape["head_dim"]), ts[2]]),
+                W, 3 * W, quant, "neox_stack")
+
+    def attn_qkv_bias(b):
+        """q and k in the release's rotary order (llama.cpp interleaves them), v as stored."""
+        hd = shape["head_dim"]
+        qb = neox(values(b + "attn_q.bias", W), hd)
+        kb = neox(values(b + "attn_k.bias", W), hd)
+        vb = values(b + "attn_v.bias", W)
+        y = np.concatenate([qb, kb, vb])
+        add(b + "attn_qkv.bias", "BF16", [3 * W], 6 * W, lambda y=y: iter((bf16_bytes(y),)), "bf16_stacked")
+
+    def patches():
+        slabs = [values(f"v.patch_embd.weight{s}", PT, PT, 3, W).reshape(W, -1) for s in ("", ".1")]
+        yield bf16_bytes(np.concatenate(slabs, axis=1))
+
+    src.need("v.patch_embd.weight.1", PT, PT, 3, W)
+    add("v.patch_embd", "BF16", [2 * 3 * PT * PT, W], 2 * W * 2 * 3 * PT * PT, patches, "temporal_slabs")
+    small("v.position_embd", "v.position_embd.weight", W, G * G)
+    for name, key, cols, rows in (("v.adapter_fc1", "mm.0.weight", 4 * W, P), ("v.adapter_fc2", "mm.1.weight", P, P),
+                                  ("v.projection", "mm.2.weight", P, E)):
+        small(name, key, cols, rows)
+    for pp in ("pre", "post"):
+        for ss in ("weight", "bias"):
+            small(f"v.ln_{pp}.{ss}", f"v.{pp}_ln.{ss}", W)
+    for l in range(shape["layers"]):
+        b = f"v.blk.{l}."
+        for ss in ("weight", "bias"):
+            for n in ("ln1.", "ln2."):
+                small(b + n + ss, b + n + ss, W)
+        attn_qkv(b)
+        attn_qkv_bias(b)
+        product(b + "attn_out.weight", values(b + "attn_out.weight", W, W).reshape(W, W), W, W, quant, "vision_matrix")
+        small(b + "attn_out.bias", b + "attn_out.bias", W)
+        # in an MXFP8 tower the MLP's first product stays NVFP4_PLANES, as the release stores it (W4A16 in the engine)
+        up_ty = "nvfp4" if quant == "mxfp8" else quant
+        product(b + "ffn_up.weight", values(b + "ffn_up.weight", W, F).reshape(F, W), W, F, up_ty,
+                "nvfp4_planes" if up_ty == "nvfp4" and quant == "mxfp8" else "vision_matrix")
+        small(b + "ffn_up.bias", b + "ffn_up.bias", F)
+        product(b + "ffn_down.weight", values(b + "ffn_down.weight", F, W).reshape(W, F), F, W, quant, "vision_matrix")
+        small(b + "ffn_down.bias", b + "ffn_down.bias", W)
+    return items, kv
+
+
 # ------------------------------------------------------------------ verify
 
 def release_bits(meta: dict, tensor, ck, same, bad, untile) -> set:

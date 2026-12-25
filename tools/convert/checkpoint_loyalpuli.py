@@ -56,7 +56,8 @@ SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}
          r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
-TYPE_ID = {"F32": 0, "Q4_0": 2, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "TQ1_G": 144}
+TYPE_ID = {"F32": 0, "Q4_0": 2, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "NVFP4_PLANES": 45, "MXFP8": 46,
+           "TQ1_G": 144}
 TQ1_BLOCK = 58          # bytes of a 256-value TQ1_G block
 GAIN_LUT = np.array([0.62, 0.86, 1.12, 1.48], np.float32)
 
@@ -641,6 +642,15 @@ def build(a, Job, fingerprint, die) -> None:
             plan.draft = dcfg
             plan.kv.update(draft_kv(dcfg))
             add_draft(plan, dcfg)
+        if getattr(a, "vision_from", None):
+            import museglimmer_gguf as MGG
+            import checkpoint_museglimmer_vision as MV
+            clip = MGG.Source(a.vision_from, "clip")
+            vitems, vkv = MV.gguf_tower(clip, getattr(a, "vision_quant", None) or "mxfp8")
+            plan.kv.update({A + "vision." + k: v for k, v in vkv.items()})
+            for name_, ty, ne, size, fn, how in vitems:
+                plan.add(name_, ty, ne, size, fn, how)
+            plan.vision = clip.path
         kv = plan.kv
     except S.ConvertError as e:
         die(str(e))
@@ -664,6 +674,13 @@ def build(a, Job, fingerprint, die) -> None:
             if plan.draft is not None:
                 meta["drafter"] = {"dir": pathlib.Path(a.drafter).name,
                                    "config_sha256": hashlib.sha256((pathlib.Path(a.drafter) / "config.json").read_bytes()).hexdigest()}
+            if getattr(plan, "vision", None) is not None:
+                vp = pathlib.Path(plan.vision)
+                meta["vision"] = {"gguf": vp.name, "size": vp.stat().st_size,
+                                  "fingerprint_sha256_first_last_64mib_and_size": fingerprint(vp),
+                                  "quant": getattr(a, "vision_quant", None) or "mxfp8"}
+                meta["sources"].append({"path": vp.name, "size": vp.stat().st_size,
+                                        "fingerprint_sha256_first_last_64mib_and_size": fingerprint(vp)})
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
