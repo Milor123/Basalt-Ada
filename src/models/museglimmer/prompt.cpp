@@ -291,6 +291,8 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
                                           (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+    // a native NVFP4 matrix's GGUF tensor scale (a planes matrix's is w.scale, already the gemm's alpha)
+    if (w.native() && w.gguf_scale != 1.0f) bk::scale_inplace(y, (int64_t) w.rows * rows, w.gguf_scale, st);
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,

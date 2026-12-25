@@ -22,7 +22,10 @@ The pack keeps every projection ternary; the rotation and the scales are the gra
   tokenizer/*, meta from the release's config.json, generation_config.json, tokenizer.json, tokenizer_config.json and
                     chat_template.jinja.
 
-The release is text only: no vision tower, no drafter. The pack carries no `v.*` or `dflash.*` tensors.
+The release is text only: no vision tower. Its matching DFlash 2 drafter, when given with --drafter DIR
+(meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), is converted as the `dflash.*` tensors: its NVFP4 projections kept
+as ggml NVFP4 blocks (type 40, the block layout of the release's codes and scale bytes) with their tensor scale as
+`<name>.scale`, its convolutions, norms and selector BF16 as stored. The pack carries no `v.*` tensors.
 """
 from __future__ import annotations
 
@@ -38,6 +41,8 @@ import time
 import numpy as np
 
 import checkpoint as C
+import checkpoint_file as CF
+import fp8_fp4_codecs
 import model_sections as S
 from model_file import TENSOR_ALIGN, Stream
 
@@ -51,7 +56,7 @@ SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}
          r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
          r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
-TYPE_ID = {"F32": 0, "Q4_0": 2, "Q8_0": 8, "BF16": 30, "TQ1_G": 144}
+TYPE_ID = {"F32": 0, "Q4_0": 2, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "TQ1_G": 144}
 TQ1_BLOCK = 58          # bytes of a 256-value TQ1_G block
 GAIN_LUT = np.array([0.62, 0.86, 1.12, 1.48], np.float32)
 
@@ -180,10 +185,13 @@ class Plan:
     def __init__(self, sh: Shards, g: Release):
         self.sh, self.g = sh, g
         self.items: list[tuple] = []
+        self.draft = None
         self.kv = self._kv()
         self.tokens = sh.dir / "tokenizer.json"
         check(self.tokens.is_file(), f"{sh.dir}: no tokenizer.json")
         self._text()
+        if self.draft is not None:
+            add_draft(self, self.draft)
 
     def _kv(self):
         """The GGUF metadata the engine reads, from the release's config.json, generation_config.json, tokenizer and card."""
@@ -415,6 +423,175 @@ def tq1_g_bytes(sh: Shards, l: int, rel: str, rows: int, K: int) -> bytes:
     return out.tobytes()
 
 
+# ------------------------------------------------------------------ the DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+FP4_SUFFIX = {   # pack suffix under dflash.blk.L. -> release name under layers.L.
+    "attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
+    "attn_output": "self_attn.o_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj", "ffn_down": "mlp.down_proj",
+}
+DRAFT_BF16 = {   # pack suffix -> release suffix under layers.L.
+    "attn_norm.weight": "input_layernorm.weight", "post_attention_norm.weight": "post_attention_layernorm.weight",
+    "attn_q_norm.weight": "self_attn.q_norm.weight", "attn_k_norm.weight": "self_attn.k_norm.weight",
+    "attn_conv.base": "attention_conv.base_kernel", "attn_conv.weight": "attention_conv.kernel_projection.weight",
+    "ffn_conv.base": "mlp_conv.base_kernel", "ffn_conv.weight": "mlp_conv.kernel_projection.weight",
+}
+DRAFT_GLOBAL_BF16 = {
+    "dflash.hidden_norm.weight": "hidden_norm.weight", "dflash.norm.weight": "norm.weight",
+    "dflash.selector.hidden.weight": "candidate_selector.hidden_projection.weight",
+    "dflash.selector.pred": "candidate_selector.predecessor_codebook",
+    "dflash.selector.succ": "candidate_selector.successor_codebook",
+}
+# the drafter's shape the engine runs (pack.cpp, DrafterGeometry): 5 layers, heads 32/8 of 128, width and MLP of the
+# target, taps 1/13/25/37/49, block 16, selector rank 256 top-k 16, two-tap convolutions over 16-value groups
+DRAFT_LAYERS, DRAFT_HEAD, DRAFT_NKV, DRAFT_RANK, DRAFT_TOPK, DRAFT_BLOCK, DRAFT_MASK = 5, 32, 8, 256, 16, 16, 201818
+DRAFT_TARGETS = [1, 13, 25, 37, 49]
+
+
+def ck_f32(ck, name) -> float:
+    p, off, dt, sh, n = ck.t[name]
+    if dt != "F32" or n != 4:
+        raise S.ConvertError(f"{name} is {dt} {sh}, expected one F32")
+    return float(np.fromfile(p, dtype="<f4", count=1, offset=off)[0])
+
+
+def ck_raw_rows(ck, name, row0, rows, row_bytes):
+    p, off, _, _, _ = ck.t[name]
+    return np.fromfile(p, dtype=np.uint8, count=rows * row_bytes, offset=off + row0 * row_bytes).reshape(rows, row_bytes)
+
+
+class DraftConfig:
+    """The drafter release's config.json, checked against the target and the engine."""
+
+    def __init__(self, d):
+        ck = CF.Checkpoint(d, single=True)
+        c = ck.config
+        if c.get("architectures") != ["DFlash2DraftModel"]:
+            raise S.ConvertError(f"{d}: not a DFlash2DraftModel")
+        dc = c.get("dflash_config") or {}
+        got = (int(c["hidden_size"]), int(c["intermediate_size"]), int(c["num_hidden_layers"]),
+               int(c["num_attention_heads"]), int(c["num_key_value_heads"]), int(c["head_dim"]))
+        if got != (H, FF, DRAFT_LAYERS, DRAFT_HEAD, DRAFT_NKV, HD):
+            raise S.ConvertError(f"{d}: the drafter's geometry {got} is not Glimmer 1.5's DFlash assistant")
+        if int(c["vocab_size"]) != V or int(c.get("num_target_layers", 0)) != L:
+            raise S.ConvertError(f"{d}: the drafter's vocabulary or target layer count differs from the model's")
+        if [int(t) for t in dc.get("target_layer_ids", [])] != DRAFT_TARGETS:
+            raise S.ConvertError(f"{d}: target layers {dc.get('target_layer_ids')}, expected {DRAFT_TARGETS}")
+        if (int(dc.get("block_size", 0)), int(dc.get("selector_rank", 0)), int(dc.get("selector_top_k", 0)),
+                int(dc.get("conv_kernel_size", 0)), int(dc.get("conv_group_size", 0))) != \
+                (DRAFT_BLOCK, DRAFT_RANK, DRAFT_TOPK, 2, 16):
+            raise S.ConvertError(f"{d}: the drafter's block/selector/convolution settings are not the engine's")
+        if int(dc.get("mask_token_id", -1)) != DRAFT_MASK:
+            raise S.ConvertError(f"{d}: mask token {dc.get('mask_token_id')}, expected {DRAFT_MASK}")
+        if c.get("is_causal") is not False or set(c.get("layer_types", [])) != {"sliding_attention"} or \
+                not c.get("use_sliding_window", True) or int(c["sliding_window"]) != WINDOW:
+            raise S.ConvertError(f"{d}: expected the non-causal sliding-window drafter of window {WINDOW}")
+        rope = c.get("rope_parameters") or {}
+        if rope.get("rope_type", "default") != "default":
+            raise S.ConvertError(f"{d}: rope_type {rope.get('rope_type')}")
+        q = c.get("quantization_config") or {}
+        if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "W4A16_NVFP4" or int(q.get("group_size", 0)) != 16:
+            raise S.ConvertError(f"{d}: not Model Optimizer's W4A16_NVFP4 drafter export")
+        self.ck = ck
+        self.eps = float(c["rms_norm_eps"])
+        self.theta = float(rope["rope_theta"])
+        self.rank, self.top_k = DRAFT_RANK, DRAFT_TOPK
+
+
+def nvfp4_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """Model Optimizer's NVFP4 rows -> ggml NVFP4 blocks (type 40, 36 bytes per 64 values): the four UE4M3 sub-block
+    scales, then qs[8s + j] holding value 16s + j in its low nibble and 16s + j + 8 in its high nibble.  `codes`
+    [rows, K/2] (value 2i low nibble, 2i+1 high), `scales` [rows, K/16]."""
+    rows, half = codes.shape
+    K = half * 2
+    if K % 64 or scales.shape != (rows, K // 16):
+        raise S.ConvertError(f"NVFP4 rows: codes {codes.shape} and scales {scales.shape} do not match")
+    nb = K // 64
+    out = np.zeros((rows, nb, 36), np.uint8)
+    out[:, :, :4] = scales.reshape(rows, nb, 4)
+    # value v of a block is code byte v // 2, low nibble for even v; ggml's qs[8 s + j] holds (16s + j, 16s + j + 8)
+    vals = np.stack((codes & 15, codes >> 4), -1).reshape(rows, nb, 4, 16)
+    lo = vals[:, :, :, :8]
+    hi = vals[:, :, :, 8:]
+    out[:, :, 4:] = (lo | (hi << 4)).reshape(rows, nb, 32)
+    return out.reshape(-1)
+
+
+def add_draft(plan, cfg: DraftConfig) -> None:
+    """The drafter's tensors appended to `plan` (Plan) from the assistant release."""
+    ck = cfg.ck
+    plan.draft = cfg
+    E = H
+    qd, kd = DRAFT_HEAD * HD, DRAFT_NKV * HD
+    dyn = 4 * E // 16
+    for name, src, shape in (("dflash.selector.hidden.weight", "candidate_selector.hidden_projection.weight", [DRAFT_RANK, E]),
+                             ("dflash.selector.pred", "candidate_selector.predecessor_codebook", [V, DRAFT_RANK]),
+                             ("dflash.selector.succ", "candidate_selector.successor_codebook", [V, DRAFT_RANK]),
+                             ("dflash.hidden_norm.weight", "hidden_norm.weight", [E]),
+                             ("dflash.norm.weight", "norm.weight", [E])):
+        ck.need(src, "BF16", shape)
+        plan.add(name, "BF16", list(reversed(shape)), int(np.prod(shape)) * 2,
+                 lambda src=src: ck.raw(src).tobytes(), "as_stored_draft")
+    # the feature projection: [E][E * n_targets] NVFP4 -> one [E][E] matrix per target layer (columns as stored)
+    nfc = len(DRAFT_TARGETS)
+    ck.need("fc.weight", "U8", [E, E * nfc // 2])
+    ck.need("fc.weight_scale", "F8_E4M3", [E, E * nfc // 16])
+    s2 = ck_f32(ck, "fc.weight_scale_2")
+    for j in range(nfc):
+        plan.add(f"dflash.fc.{j}.weight", "NVFP4", [E, E], E * (E // 64) * 36,
+                 lambda j=j: draft_fc_chunk(ck, j, E, nfc), "nvfp4_columns")
+        plan.add(f"dflash.fc.{j}.scale", "F32", [1], 4, lambda s2=s2: np.float32(s2).tobytes(), "weight_scale_2")
+    for l in range(DRAFT_LAYERS):
+        P, b = f"layers.{l}.", f"dflash.blk.{l}."
+        for suf, src in DRAFT_BF16.items():
+            shape = {"attn_q_norm.weight": [HD], "attn_k_norm.weight": [HD],
+                     "attn_conv.base": [2, 2, E], "ffn_conv.base": [2, 2, E],
+                     "attn_conv.weight": [dyn, E], "ffn_conv.weight": [dyn, E]}.get(suf, [E])
+            ck.need(P + src, "BF16", shape)
+            plan.add(b + suf, "BF16", list(reversed(shape)), int(np.prod(shape)) * 2,
+                     lambda src=P + src: ck.raw(src).tobytes(), "as_stored_draft")
+        for suf, src in FP4_SUFFIX.items():
+            K, rows = {"attn_q": (E, qd), "attn_k": (E, kd), "attn_v": (E, kd), "attn_output": (qd, E),
+                       "ffn_gate": (E, FF), "ffn_up": (E, FF), "ffn_down": (FF, E)}[suf]
+            ck.need(P + src + ".weight", "U8", [rows, K // 2])
+            ck.need(P + src + ".weight_scale", "F8_E4M3", [rows, K // 16])
+            plan.add(b + suf + ".weight", "NVFP4", [K, rows], rows * (K // 64) * 36,
+                     lambda src=P + src, rows=rows, K=K: draft_nvfp4_chunk(ck, src, rows, K), "nvfp4_as_stored")
+            plan.add(b + suf + ".scale", "F32", [1], 4,
+                     lambda src=P + src: np.float32(ck_f32(ck, src + ".weight_scale_2")).tobytes(), "weight_scale_2")
+
+
+def draft_fc_chunk(ck, j, E, n):
+    """Slice j ([E][E]) of the drafter's feature projection as ggml NVFP4 blocks."""
+    K = E * n
+    for r0 in range(0, E, 1024):
+        rows = min(1024, E - r0)
+        codes = np.fromfile(ck.t["fc.weight"][0], np.uint8, count=rows * (K // 2),
+                            offset=ck.t["fc.weight"][1] + r0 * (K // 2)).reshape(rows, K // 2)
+        codes = codes[:, j * E // 2:(j + 1) * E // 2]
+        sc = np.fromfile(ck.t["fc.weight_scale"][0], np.uint8, count=rows * (K // 16),
+                         offset=ck.t["fc.weight_scale"][1] + r0 * (K // 16)).reshape(rows, K // 16)
+        sc = sc[:, j * E // 16:(j + 1) * E // 16]
+        yield nvfp4_blocks(np.ascontiguousarray(codes), np.ascontiguousarray(sc)).tobytes()
+
+
+def draft_nvfp4_chunk(ck, src, rows, K):
+    """A drafter projection's NVFP4 as ggml blocks (type 40), row blocks read in chunks."""
+    for r0 in range(0, rows, 1024):
+        n = min(1024, rows - r0)
+        codes = ck_raw_rows(ck, src + ".weight", r0, n, K // 2)
+        sc = ck_raw_rows(ck, src + ".weight_scale", r0, n, K // 16)
+        yield nvfp4_blocks(codes, sc).tobytes()
+
+
+def draft_kv(cfg: DraftConfig) -> dict:
+    P = A + "dflash."
+    return {P + "block_count": DRAFT_LAYERS, P + "block_size": DRAFT_BLOCK, P + "mask_token_id": DRAFT_MASK,
+            P + "target_layers": DRAFT_TARGETS, P + "conv_kernel": 2, P + "conv_group": 16,
+            P + "selector_rank": DRAFT_RANK, P + "selector_top_k": DRAFT_TOPK, P + "sliding_window": WINDOW,
+            P + "attention.head_count": DRAFT_HEAD, P + "attention.head_count_kv": DRAFT_NKV,
+            P + "attention.key_length": HD, P + "feed_forward_length": FF,
+            P + "rope.freq_base": C.f32(cfg.theta), P + "attention.layer_norm_rms_epsilon": C.f32(cfg.eps)}
+
+
 def q4_0(x: np.ndarray) -> bytes:
     """ggml's reference Q4_0 rounding over rows of a float32 array: blocks of 32, fp16 d = amax / 8."""
     b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
@@ -459,6 +636,11 @@ def build(a, Job, fingerprint, die) -> None:
         plan = Plan(sh, g)
         name = a.name or "Loyal Puli 1.5 30B"
         plan.kv["general.name"] = name
+        if getattr(a, "drafter", None):
+            dcfg = DraftConfig(a.drafter)
+            plan.draft = dcfg
+            plan.kv.update(draft_kv(dcfg))
+            add_draft(plan, dcfg)
         kv = plan.kv
     except S.ConvertError as e:
         die(str(e))
@@ -479,6 +661,9 @@ def build(a, Job, fingerprint, die) -> None:
                 tens[name_] = {"type": type_name, "type_id": tid, "shape": [int(x) for x in ne], "bytes": size,
                                "offset": off, "how": how}
             meta = meta_json(a, sh, kv, tens, name, fingerprint)
+            if plan.draft is not None:
+                meta["drafter"] = {"dir": pathlib.Path(a.drafter).name,
+                                   "config_sha256": hashlib.sha256((pathlib.Path(a.drafter) / "config.json").read_bytes()).hexdigest()}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True

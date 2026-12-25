@@ -29,6 +29,7 @@ void cpu_iq4_xs(const uint8_t* b, float* o) { basalt::dequantize_iq4_xs(b, o); }
 void cpu_q5_k(const uint8_t* b, float* o) { basalt::dequantize_q5_K(b, o); }
 void cpu_q6_k(const uint8_t* b, float* o) { basalt::dequantize_q6_K(b, o); }
 void cpu_tq1_g(const uint8_t* b, float* o) { basalt::dequantize_tq1_g(b, o); }
+void cpu_nvfp4(const uint8_t* b, float* o) { basalt::dequantize_nvfp4(b, o); }
 
 }  // namespace
 
@@ -36,7 +37,7 @@ int main(int argc, char** argv) {
     const int64_t rows = argc > 1 ? std::atoll(argv[1]) : 10240, cols = argc > 2 ? std::atoll(argv[2]) : 2560;
     const int iters = argc > 3 ? std::atoi(argv[3]) : 50;
     const Ty tys[] = {{23, 256, 136, "IQ4_XS", cpu_iq4_xs}, {8, 32, 34, "Q8_0", cpu_q8_0},
-                      {13, 256, 176, "Q5_K", cpu_q5_k}, {14, 256, 210, "Q6_K", cpu_q6_k}, {144, 256, 58, "TQ1_G", cpu_tq1_g}};
+                      {13, 256, 176, "Q5_K", cpu_q5_k}, {14, 256, 210, "Q6_K", cpu_q6_k}, {144, 256, 58, "TQ1_G", cpu_tq1_g}, {40, 64, 36, "NVFP4", cpu_nvfp4}};
     int fails = 0;
     std::mt19937 rng(7);
     for (const Ty& t : tys) {

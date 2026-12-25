@@ -948,8 +948,8 @@ def main():
             G.build(a, Job, fingerprint, die)
             return
         if (Path(a.checkpoint) / "pack.json").is_file() and (Path(a.checkpoint) / "scales.st").is_file():
-            if a.head or a.dflash2 or a.drafter:
-                ap.error("a Loyal Puli --checkpoint takes only --out, --name and --force")
+            if a.head or a.dflash2:
+                ap.error("a Loyal Puli --checkpoint takes only --out, --drafter, --name and --force")
             import checkpoint_loyalpuli as LP
             LP.build(a, Job, fingerprint, die)
             return
