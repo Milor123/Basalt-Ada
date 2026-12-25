@@ -337,9 +337,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         cudaMemcpyAsync(bounds_ + 1, ids_ + (ids == ids_ ? grid : 2 * grid), sizeof(int32_t), cudaMemcpyDeviceToDevice, st);
     }
     const auto mul = [&](const Mat& mat, float* x, float* y, int64_t ld) {
-        // BF16 and scaled NVFP4 need packed rows. Q/G/K/V share a wider row before the MLP uses gate_.
+        // BF16, scaled NVFP4 and TQ1_G write dense rows (their products take no row stride). Q/G/K/V share a wider
+        // row before the MLP uses gate_.
         const bool packed = mat.type == 30 || mat.gguf_scale != 1.0f;
-        float* dst = packed && ld != mat.rows ? gate_ : y;
+        float* dst = (packed || mat.tq1g()) && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {
             bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
         } else if (mat.tq1g()) {
@@ -350,7 +351,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (grid > rows) cudaMemsetAsync(rot_ + rows * mat.K, 0, (grid - rows) * mat.K * sizeof(float), st);
             bk::quantize_q8_1_rows(rot_, grid, mat.K, q8_, st);
             bk::native_mmvq(mat.type, mat.w, q8_, dst, (int) mat.K, (int) mat.rows, grid, st);
-            tq1g_row_scale(dst, mat.out_scale, (int) mat.rows, packed ? (int) mat.rows : (int) ld, rows, st);
+            tq1g_row_scale(dst, mat.out_scale, (int) mat.rows, (int) mat.rows, rows, st);
             if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
         } else {
             namespace mmq = prefill::mmq;
