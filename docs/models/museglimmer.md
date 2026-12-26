@@ -57,11 +57,12 @@ against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-pa
 and no drafter. All six projection matrices of every layer (query, attention gate, output, the three MLP projections) stay
 ternary as ggml type 144 (`TQ1_G`: 256 values in 58 bytes, 1.81 bpw — base-3 trits five to a byte in TQ1_0's digit order,
 a 2-bit gain index per 16 weights from {0.62, 0.86, 1.12, 1.48} and an 8-bit log scale per 128 weights,
-`2^((s - 128) / 24)`); the output head is ternary too, in a rotated basis. Each ternary matrix is stored as
+`2^((s - 128) / 24)`). Each ternary matrix is stored as
 `diag(out_scale) · M · H512 · diag(in_scale)`: the graph scales the activation by the release's per-input-channel factor
 (`<name>.in_scale`), rotates it by the normalized 512-point Sylvester-Hadamard transform, multiplies the blocks and
-scales the rows by the release's per-row factor (`<name>.out_scale`). The key and value projections are Q8_0 and the
-embedding Q4_0, their rotation and per-input-channel factor baked in at conversion. The release is text only: no `v.*`
+scales the rows by the release's per-row factor (`<name>.out_scale`). The key and value projections are Q8_0, and the
+embedding and output head Q4_0, their rotation and per-input-channel factor baked into the weights at conversion (so
+the graph runs them plain: no rotation, no scale). The release is text only: no `v.*`
 tower of its own, so a tower needs `--vision-from FILE` (a Muse Glimmer 1.5 clip mmproj GGUF), and `--spec 0` applies
 unless `--drafter DIR` is given.
 
@@ -74,14 +75,17 @@ At 6.88 GiB of weights it leaves room for the nvfp4 KV pool to 450K on a 12 GB c
 
 On one 12 GB RTX 4070 (sm_89, 200 W), `--kv nvfp4 --vram-reserve-mib 128 --ram-reserve-mib 0`, a 167-token prompt and
 128 greedy tokens at `--spec 0`: prefill 166 tokens in 0.87 s and decode 3.6 s (35 tok/s) at a 131K context. A decode
-token reads 5.97 GB of ternary weights; the TQ1_G mat-vec is 25.2 ms of it (229 GB/s against the card's 478 GB/s read
-floor), the 312 rotations 0.56 ms, the q8_1 quantize 0.27 ms and the row scales 0.26 ms (`museglimmer_tq1g_bench`).
+token reads 6.42 GB of weights: the 312 ternary matrices (5.66 GB, 5.97 GB a token counting the 52 reads) through the
+TQ1_G mat-vec, and the Q4_0 head (721 MiB) through the plain Q4_0 mat-vec. The TQ1_G mat-vec is 25.2 ms of the step
+(229 GB/s against the card's 478 GB/s read floor), the Q4_0 head 1.6 ms (475 GB/s, the card's bandwidth: Q4_0 decodes
+cheaply), the 312 rotations 0.56 ms, the q8_1 quantize 0.27 ms and the row scales 0.26 ms (`museglimmer_tq1g_bench`, whose
+head is the converter's Q4_0 one).
 
 `--drafter DIR` adds the matching DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): its NVFP4
 projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. With `--spec 16` the
 drafts cut decode time; the greedy tokens are unchanged.
 
-`--vision-from FILE` (with `--vision-quant mxfp8|bf16`, `mxfp8` by default) adds the Muse Glimmer 1.5 vision tower from a
+`--vision-from FILE` (with `--vision-quant mxfp8|bf16`, `mxfp8` by default on this route) adds the Muse Glimmer 1.5 vision tower from a
 clip mmproj GGUF (`clip.vision.projector_type muse-glimmer-1.5`): 50 layers of a 1,536-wide ViT (16 heads of 96, 8,960-wide
 MLP, 14-pixel patches merged 2 × 2 over two frames, a 32 × 32 position table), its 4,096-wide adapter and the projection
 to 6,656. `mxfp8` stores the attention projections and `ffn_down` as MXFP8 (type 46: an E8M0 scale per 32 values, E4M3

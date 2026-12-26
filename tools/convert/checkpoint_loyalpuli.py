@@ -10,14 +10,16 @@ layer: the ternary projections' `.q` trit bytes, `.g` gain indices and `.r` per-
 The pack keeps every projection ternary; the rotation and the scales are the graph's, not baked into the weights
 (models/museglimmer/kernels/tq1g.cu):
 
-  TQ1_G (type 144)  q, attn-gate, o and the three MLP projections of every layer, and the output head: the release's
-                    ternary blocks (the `.q` base-3 bytes repacked into TQ1_0's digit order, `.g` and `.s` beside them).
+  TQ1_G (type 144)  the six layer projections (q, attn-gate, o, ffn gate/up/down): the release's ternary blocks (the
+                    `.q` base-3 bytes repacked into TQ1_0's digit order, `.g` and `.s` beside them).
   <proj>.in_scale   F32 [K]: the release's per-input-channel scale `.d`; the graph multiplies the activation by it
                     before the 512-point Hadamard rotation.
   <proj>.out_scale  F32 [rows]: the release's per-row factor `.r`; the graph multiplies the product by it.
   Q8_0 (type 8)     the k and v projections: the release's 4-bit affine codes (group of 64) rounded to Q8_0 once here,
                     the per-row factor `.d` folded into the row's blocks.
-  Q4_0 (type 2)     the token embedding: the release's 3-bit affine codes (group of 128) rounded to Q4_0.
+  Q4_0 (type 2)     the token embedding (the release's 3-bit affine codes, group of 128) and the output head (its
+                    4-bit affine codes): both rotated and scaled by `.d` and rounded to Q4_0 here, so the rotation and
+                    the per-input-channel factor are baked into the weights and the graph runs them plain.
   F32 norms         the layer norms as the engine reads them: 1 + w for a layer's centered norms, w for the final one.
   tokenizer/*, meta from the release's config.json, generation_config.json, tokenizer.json, tokenizer_config.json and
                     chat_template.jinja.
@@ -664,7 +666,9 @@ def build(a, Job, fingerprint, die) -> None:
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
                 job.file(f"tokenizer/{p.name}", p)
             t = time.time()
-            offs = w.add_parts("gguf", [plan.tensor_bytes(it) for it in plan.items], TENSOR_ALIGN)
+            # a generator: add_parts consumes each part as it writes it, so a completed matrix is released before the
+            # next one is encoded instead of all 312 TQ1_G blobs (5.27 GiB) living at once
+            offs = w.add_parts("gguf", (plan.tensor_bytes(it) for it in plan.items), TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tens = {}
             for (name_, type_name, tid, ne, size, _, how), off in zip(plan.items, offs):
