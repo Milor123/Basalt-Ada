@@ -86,11 +86,13 @@ __device__ __forceinline__ int tq1_g_chunk_dot(const int (&w)[4], const int8_t* 
 }
 
 // One call of Fmt<144> (ipb = 8 a super-block, step = 1): iqs is the call index 0..7, 32 values = two 16-weight
-// chunks = one q8_1 block.  Each chunk carries its own gain and its half's log scale.
+// chunks = one q8_1 block.  Each chunk carries its own gain and its half's log scale.  The call's two chunks are 2 iqs
+// and 2 iqs + 1, whose log-scale byte (c >> 3) is the same one, so the scale is decoded once for both.
 __device__ __forceinline__ float vec_dot_tq1_g_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                      const int& kbx, const int& iqs) {
     const block_tq1_g* b = (const block_tq1_g*) vbq + kbx;
     const block_q8_1* y = bq8_1 + iqs;
+    const float s = tq1_g_scale(b->s[iqs >> 2]);
     float sum = 0.0f;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -99,7 +101,7 @@ __device__ __forceinline__ float vec_dot_tq1_g_q8_1(const void* __restrict__ vbq
         tq1_g_chunk(b, c, w);
         const int sumi = tq1_g_chunk_dot(w, y->qs + 16 * h);
         const int g = (b->g[c >> 2] >> (2 * (c & 3))) & 3;
-        sum += (float) sumi * tq1_g_gain(g) * tq1_g_scale(b->s[c >> 3]);
+        sum += (float) sumi * tq1_g_gain(g) * s;
     }
     return __low2float(y->ds) * sum;
 }
@@ -112,6 +114,8 @@ struct SplitTq1G {
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_tq1_g* b = (const block_tq1_g*) vbq + kbx;
         W r;
+        // the pair's two chunks share one log-scale byte (c >> 3 is iqs >> 2 for both: c = 2 iqs, 2 iqs + 1)
+        const float s = tq1_g_scale(b->s[iqs >> 2]);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int c = 2 * iqs + h;
@@ -119,7 +123,7 @@ struct SplitTq1G {
             tq1_g_chunk(b, c, w);
 #pragma unroll
             for (int k = 0; k < 4; ++k) r.t[4 * h + k] = w[k];
-            r.a[h] = tq1_g_gain((b->g[c >> 2] >> (2 * (c & 3))) & 3) * tq1_g_scale(b->s[c >> 3]);
+            r.a[h] = tq1_g_gain((b->g[c >> 2] >> (2 * (c & 3))) & 3) * s;
         }
         return r;
     }
