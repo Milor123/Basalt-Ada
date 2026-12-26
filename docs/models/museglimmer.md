@@ -79,7 +79,10 @@ token reads 6.42 GB of weights: the 312 ternary matrices (5.66 GB, 5.97 GB a tok
 TQ1_G mat-vec, and the Q4_0 head (721 MiB) through the plain Q4_0 mat-vec. The TQ1_G mat-vec is 25.2 ms of the step
 (229 GB/s against the card's 478 GB/s read floor), the Q4_0 head 1.6 ms (475 GB/s, the card's bandwidth: Q4_0 decodes
 cheaply), the 312 rotations 0.56 ms, the q8_1 quantize 0.27 ms and the row scales 0.26 ms (`museglimmer_tq1g_bench`, whose
-head is the converter's Q4_0 one).
+head is the converter's Q4_0 one). On cards with the int8 tensor cores (compute capability 8.x) the prompt products run
+W8A8 instead, and that 167-token prompt measured 0.87 s -> 0.26 s (197 -> 647 tok/s) with decode and the greedy tokens
+unchanged; the same run over 120 paired conversations moved KLD -0.00003 ± 0.00007 and top-1 agreement +0.05 ± 0.02
+points.
 
 `--drafter DIR` adds the matching DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): its NVFP4
 projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. With `--spec 16` the
@@ -136,12 +139,16 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
   Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128 inputs.
-- **Ternary packs (`TQ1_G`, type 144):** decode and prompt both run the blocks on q8_1 activations through the decode-
-  once Split: a pass decodes its ternary block once and applies it to every column it takes (8, 16 or 32), and a warp
+- **Ternary packs (`TQ1_G`, type 144):** decode runs the blocks on q8_1 activations through the decode-once Split: a
+  pass decodes its ternary block once and applies it to every column it takes (8, 16 or 32), and a warp
   holds two or three rows so one activation read serves them all (one column and under 1,024 rows take the plain multi
   kernels). A column's bits do not depend on the pass width or the row group. The rotation and the two scales are three
   kernels beside the product: `tq1g_rot` (bf16 or fp32 rows, 512-point Sylvester-Hadamard in shared memory, one block a
-  row block), `quantize_q8_1_rows`, then the product, then `tq1g_row_scale`.
+  row block), `quantize_q8_1_rows`, then the product, then `tq1g_row_scale`. Prompt products run W8A8 on the int8 tensor
+  cores where the card has them (compute capability 8.x, widths multiples of 128): `tq1g_to_i8` decodes a chunk's ternary
+  matrix to int8 rows (each row's scale is its largest magnitude / 127 with `out_scale` folded in, so no `tq1g_row_scale`
+  pass follows, and a trit's code is its factor's rounded code times -1, 0 or +1) and the rotated activation is rounded to
+  int8 rows for one int8 GEMM.
 
 ## Memory
 
