@@ -5,6 +5,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -289,6 +290,100 @@ void rot_case(int rows, int K, bool x_bf16 = false) {
     cudaFree(dos);
 }
 
+// A TQ1_G matrix as the row-scaled int8 codes the prompt path's tensor-core products read (tq1g_to_i8): the codes and the
+// row scales against the host dequantizer, and a product over them against the exact double product of the codes they
+// stand for (i8::gemm is exact in int32, so the only rounding is the one storing it as fp32).
+void to_i8_case(int rows, int K, int T, std::mt19937& g) {
+    const int nb = K / 256;
+    std::vector<uint8_t> w((size_t) rows * nb * 58);
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& v : w) v = (uint8_t) byte(g);
+    for (size_t b = 0; b < (size_t) rows * nb; ++b) {
+        w[b * 58 + 56] = (uint8_t) (120 + (g() % 16));
+        w[b * 58 + 57] = (uint8_t) (120 + (g() % 16));
+    }
+    std::uniform_real_distribution<float> u(0.05f, 4.5f);
+    std::vector<float> outs((size_t) rows);
+    for (auto& v : outs) v = u(g);
+    std::vector<float> x((size_t) (T * K));
+    std::normal_distribution<float> n;
+    for (auto& v : x) v = n(g) * (1.f + (float) (g() % 3));
+    const int64_t pbytes = basalt::prefill::i8::plane_bytes(T, K);
+    uint8_t *dw = nullptr, *dact = nullptr;
+    int8_t* dcodes = nullptr;
+    float *dscales = nullptr, *douts = nullptr, *dx = nullptr, *dy = nullptr;
+    cudaMalloc(&dw, w.size());
+    cudaMalloc(&douts, outs.size() * 4);
+    cudaMalloc(&dcodes, (size_t) rows * K);
+    cudaMalloc(&dscales, (size_t) rows * 4);
+    cudaMalloc(&dact, (size_t) pbytes);
+    cudaMalloc(&dx, x.size() * 4);
+    cudaMalloc(&dy, (size_t) T * rows * 4);
+    cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(douts, outs.data(), outs.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    basalt::models::museglimmer::tq1g_to_i8(dw, douts, rows, K, dcodes, dscales, nullptr);
+    std::vector<int8_t> codes((size_t) rows * K);
+    std::vector<float> scales((size_t) rows);
+    cudaMemcpy(codes.data(), dcodes, codes.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(scales.data(), dscales, scales.size() * 4, cudaMemcpyDeviceToHost);
+    double worst = 0.0, scale_err = 0.0;
+    bool finite = true;
+    for (int r = 0; r < rows; ++r) {
+        std::vector<float> row((size_t) K);
+        for (int b = 0; b < nb; ++b)
+            basalt::dequantize_tq1_g(w.data() + ((size_t) r * nb + b) * 58, row.data() + (size_t) b * 256);
+        double m = 0.0;
+        for (int k = 0; k < K; ++k) m = std::max(m, (double) std::fabs(row[(size_t) k]));
+        const double s = m / 127.0;
+        finite = finite && std::isfinite((double) scales[(size_t) r]);
+        const double want = s * (double) outs[(size_t) r];
+        scale_err = std::max(scale_err, want > 0 ? std::fabs((double) scales[(size_t) r] - want) / want
+                                                 : std::fabs((double) scales[(size_t) r]));
+        // the code against the value it stands for: the nearest code to w / s, a step either side of it
+        for (int k = 0; k < K; ++k) {
+            const double q = s > 0 ? (double) row[(size_t) k] / s : 0.0;
+            worst = std::max(worst, std::fabs((double) codes[(size_t) r * K + k] - q));
+        }
+    }
+    std::printf("       tq1g_to_i8 %d x %d: largest code error %.6f of a step, scale rel error %.1e, finite %s\n",
+                rows, K, worst, scale_err, finite ? "yes" : "NO");
+    // the product over the codes the device wrote, against the exact double sum the int8 tile accumulates in int32
+    basalt::prefill::i8::quantize(dx, basalt::prefill::i8::In::F32, T, K, K, dact, nullptr);
+    const basalt::prefill::i8::Segment seg{dcodes, rows, dy, rows, dscales};
+    basalt::prefill::i8::gemm_segmented(&seg, 1, K, dact, T, basalt::prefill::i8::Epilogue::Store, nullptr);
+    std::vector<float> y((size_t) T * rows);
+    cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
+    std::vector<int8_t> acodes((size_t) T * K);
+    std::vector<float> ascales((size_t) T);
+    cudaMemcpy(acodes.data(), dact, acodes.size(), cudaMemcpyDeviceToHost);
+    const size_t as_at = (size_t) ((uint8_t*) basalt::prefill::i8::plane_scales(dact, T, K) - dact);
+    cudaMemcpy(ascales.data(), (const uint8_t*) dact + as_at, ascales.size() * 4, cudaMemcpyDeviceToHost);
+    std::vector<double> ref((size_t) T * rows);
+    double ref_absmax = 0.0;
+    for (int t = 0; t < T; ++t)
+        for (int r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) acc += (double) codes[(size_t) r * K + k] * (double) acodes[(size_t) t * K + k];
+            ref[(size_t) t * rows + r] = acc * (double) ascales[(size_t) t] * (double) scales[(size_t) r];
+            ref_absmax = std::max(ref_absmax, std::fabs(ref[(size_t) t * rows + r]));
+        }
+    double max_rel = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i)
+        if (std::fabs(ref[i]) > 0.05 * ref_absmax)
+            max_rel = std::max(max_rel, std::fabs((double) y[i] - ref[i]) / std::fabs(ref[i]));
+    std::printf("       tq1g_to_i8 product %d rows x %d, %d tokens: max rel %.3e (the fp32 sum's rounding)\n", rows, K, T, max_rel);
+    check(finite && worst <= 0.5 + 2e-4 && scale_err < 1e-6, "tq1g_to_i8 codes and scales against the host dequantizer");
+    check(max_rel < 1e-5, "the int8 product stores the sum of the codes it read");
+    cudaFree(dw);
+    cudaFree(douts);
+    cudaFree(dcodes);
+    cudaFree(dscales);
+    cudaFree(dact);
+    cudaFree(dx);
+    cudaFree(dy);
+}
+
 }  // namespace
 
 int main() {
@@ -316,6 +411,9 @@ int main() {
     rot_case(3, 19968);         // the down projection's width
     rot_case(2, 19968, true);   // the decode path's bf16 activation at the same width
     rot_case(4, 6656, true);    // the decode path's bf16 activation at the hidden width
+    to_i8_case(64, 256, 8, g);
+    to_i8_case(128, 512, 16, g);
+    to_i8_case(256, 6656, 8, g);  // a projection's width
     std::printf("tq1g_parity: %s\n", fails ? "FAILED" : "OK");
     return fails ? 1 : 0;
 }
