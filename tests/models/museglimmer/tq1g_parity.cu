@@ -86,7 +86,12 @@ void dot_case(int rows, int K, std::mt19937& g) {
     basalt::kernels::iq_mmvq(144, dw, dx, dy, K, rows, 1, nullptr);
     std::vector<float> y((size_t) rows);
     cudaMemcpy(y.data(), dy, (size_t) rows * 4, cudaMemcpyDeviceToHost);
+    // max_abs is checked against the tensor's own absmax, and max_rel only over rows whose reference is a real
+    // fraction of that: with 19968 rows the fp32 sum's rounding noise (~1e-5 absolute, from the block dot's own
+    // magnitude ~1e2) is not a relative error on a row whose terms cancel to ~1e-3.
     double max_rel = 0.0, max_abs = 0.0, worst_ref = 0.0;
+    bool finite = true;
+    std::vector<double> refs((size_t) rows, 0.0), errs((size_t) rows, 0.0);
     for (int r = 0; r < rows; ++r) {
         double ref = 0.0;
         for (int b = 0; b < nb; ++b) {
@@ -94,14 +99,24 @@ void dot_case(int rows, int K, std::mt19937& g) {
             std::vector<float> dblk(d8.begin() + (size_t) b * 8, d8.begin() + (size_t) (b + 1) * 8);
             ref += block_dot(w.data() + ((size_t) r * nb + b) * 58, qblk, dblk, 8);
         }
+        refs[(size_t) r] = ref;
+        // a NaN output would pass both maxima untouched: reject it before the reductions
+        if (!std::isfinite((double) y[(size_t) r])) {
+            finite = false;
+            continue;
+        }
         const double e = std::fabs((double) y[(size_t) r] - ref);
+        errs[(size_t) r] = e;
         max_abs = std::max(max_abs, e);
         worst_ref = std::max(worst_ref, std::fabs(ref));
-        if (std::fabs(ref) > 1e-6) max_rel = std::max(max_rel, e / std::fabs(ref));
     }
-    std::printf("       iq_mmvq TQ1_G %d x %d: max abs %.6g (ref absmax %.6g), max rel %.3g\n", rows, K, max_abs, worst_ref,
-                max_rel);
-    check(max_rel < 2e-3, "iq_mmvq type 144 against the host block dot");
+    for (int r = 0; r < rows; ++r)
+        if (std::fabs(refs[(size_t) r]) > 1e-3 * worst_ref)
+            max_rel = std::max(max_rel, errs[(size_t) r] / std::fabs(refs[(size_t) r]));
+    std::printf("       iq_mmvq TQ1_G %d x %d: max abs %.6g (ref absmax %.6g, abs/absmax %.3g), max rel %.3g (rows > "
+                "1e-3 of the absmax), finite %s\n", rows, K, max_abs, worst_ref, max_abs / worst_ref, max_rel,
+                finite ? "yes" : "NO");
+    check(finite && max_abs <= 2e-3 * worst_ref && max_rel < 2e-3, "iq_mmvq type 144 against the host block dot");
     cudaFree(dw);
     cudaFree(dx);
     cudaFree(dy);
@@ -139,6 +154,11 @@ void cols_case(int rows, int K, std::mt19937& g) {
     cudaMemcpy(dx, xq.data(), xq.size(), cudaMemcpyHostToDevice);
     std::vector<float> y((size_t) cmax * rows);
     bool ok = true;
+    bool finite = true;
+    auto finite_col = [&](const float* v) {
+        for (int r = 0; r < rows; ++r)
+            if (!std::isfinite((double) v[r])) finite = false;
+    };
     for (int nc : counts) {
         cudaMemcpy(dx, xq.data(), xq.size(), cudaMemcpyHostToDevice);
         float* dy = nullptr;
@@ -154,6 +174,9 @@ void cols_case(int rows, int K, std::mt19937& g) {
             basalt::kernels::iq_mmvq(144, dw, dx + (size_t) c * xb * 36, dy1, K, rows, 1, nullptr);
             std::vector<float> y1((size_t) rows);
             cudaMemcpy(y1.data(), dy1, (size_t) rows * 4, cudaMemcpyDeviceToHost);
+            // a NaN column would be bitwise equal to itself: the outputs must be finite before the bits count
+            finite_col(y.data() + (size_t) c * rows);
+            finite_col(y1.data());
             for (int r = 0; r < rows && ok; ++r) {
                 uint32_t a = 0, b = 0;
                 std::memcpy(&a, &y[(size_t) c * rows + r], 4);
@@ -164,17 +187,36 @@ void cols_case(int rows, int K, std::mt19937& g) {
         }
         cudaFree(dy);
     }
-    std::printf("       iq_mmvq TQ1_G %d x %d ncols 1, 8, 17, 40: columns bitwise equal to the one-column call\n", rows, K);
-    check(ok, "iq_mmvq type 144 column count does not change a column's bits");
+    std::printf("       iq_mmvq TQ1_G %d x %d ncols 1, 8, 17, 40: columns bitwise equal to the one-column call, finite %s\n",
+                rows, K, finite ? "yes" : "NO");
+    check(ok && finite, "iq_mmvq type 144 column count does not change a column's bits");
     cudaFree(dw);
     cudaFree(dx);
 }
 
-void rot_case(int rows, int K) {
+// bf16 round trip: the decode path hands tq1g_rot bf16 rows (x_bf16 = true, native.cpp), so the host reference must
+// see the values the device reads.
+uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+float bf16_to_f32(uint16_t h) {
+    const uint32_t u = (uint32_t) h << 16;
+    float f = 0.f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+void rot_case(int rows, int K, bool x_bf16 = false) {
     std::mt19937 g(11);
     std::uniform_real_distribution<float> u(-1.f, 1.f);
     std::vector<float> x((size_t) rows * K), s((size_t) K);
     for (auto& v : x) v = u(g);
+    if (x_bf16)
+        for (auto& v : x) v = bf16_to_f32(f32_to_bf16(v));
     for (auto& v : s) v = 0.5f + (u(g) + 1.f);
     // host reference: (in_scale * x) rotated by H512 / sqrt(512) over each 512-value block
     std::vector<float> ref = x;
@@ -197,18 +239,31 @@ void rot_case(int rows, int K) {
             for (int i = 0; i < 512; ++i) ref[(size_t) r * K + b * 512 + i] = (float) (v[i] * inv);
         }
     float *dx = nullptr, *ds = nullptr, *dy = nullptr;
+    uint16_t* dxh = nullptr;
     cudaMalloc(&dx, x.size() * 4);
     cudaMalloc(&ds, s.size() * 4);
     cudaMalloc(&dy, x.size() * 4);
-    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    if (x_bf16) {
+        std::vector<uint16_t> xh(x.size());
+        for (size_t i = 0; i < x.size(); ++i) xh[i] = f32_to_bf16(x[i]);
+        cudaMalloc(&dxh, xh.size() * 2);
+        cudaMemcpy(dxh, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice);
+    } else {
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    }
     cudaMemcpy(ds, s.data(), s.size() * 4, cudaMemcpyHostToDevice);
-    basalt::models::museglimmer::tq1g_rot(dx, false, ds, dy, K, rows, nullptr);
+    basalt::models::museglimmer::tq1g_rot(x_bf16 ? (const void*) dxh : (const void*) dx, x_bf16, ds, dy, K, rows, nullptr);
     std::vector<float> y(x.size());
     cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
     double max_abs = 0.0;
-    for (size_t i = 0; i < y.size(); ++i) max_abs = std::max(max_abs, (double) std::fabs(y[i] - ref[i]));
-    std::printf("       tq1g_rot %d x %d: max abs %.6g\n", rows, K, max_abs);
-    check(max_abs < 1e-3, "tq1g_rot against the host Hadamard-512 reference");
+    bool finite = true;
+    for (size_t i = 0; i < y.size(); ++i) {
+        if (!std::isfinite((double) y[i])) finite = false;
+        max_abs = std::max(max_abs, (double) std::fabs(y[i] - ref[i]));
+    }
+    std::printf("       tq1g_rot %s %d x %d: max abs %.6g, finite %s\n", x_bf16 ? "bf16" : "fp32", rows, K, max_abs,
+                finite ? "yes" : "NO");
+    check(finite && max_abs < 1e-3, "tq1g_rot against the host Hadamard-512 reference");
     // the per-row scale after the product
     float* dout = nullptr;
     cudaMalloc(&dout, x.size() * 4);
@@ -227,6 +282,7 @@ void rot_case(int rows, int K) {
     for (int r = 0; r < rows; ++r) ok = ok && std::fabs(got[(size_t) r] - outs[(size_t) r]) < 1e-6f;
     check(ok, "tq1g_row_scale multiplies each row by its factor");
     cudaFree(dx);
+    if (dxh) cudaFree(dxh);
     cudaFree(ds);
     cudaFree(dy);
     cudaFree(dout);
@@ -245,11 +301,21 @@ int main() {
     dot_case(8, 256, g);
     dot_case(16, 512, g);
     dot_case(4, 6656, g);
+    // the model's actual projection geometries: q 4096x6656, o 6656x4096, gate/up 19968x6656, down 6656x19968
+    dot_case(4096, 6656, g);
+    dot_case(6656, 4096, g);
+    dot_case(19968, 6656, g);
+    dot_case(6656, 19968, g);
     cols_case(16, 1024, g);
     cols_case(1536, 1024, g);   // n_out >= 1024: the rows-a-warp kernel takes ncols 5..8 and past 16
     cols_case(1029, 1024, g);   // an odd row count: the last row group's rows past n_out
+    cols_case(4096, 6656, g);   // q (and gate at 19968 rows below)
+    cols_case(6656, 19968, g);  // down: the widest projection
     rot_case(2, 512);
     rot_case(3, 6656);
+    rot_case(3, 19968);         // the down projection's width
+    rot_case(2, 19968, true);   // the decode path's bf16 activation at the same width
+    rot_case(4, 6656, true);    // the decode path's bf16 activation at the hidden width
     std::printf("tq1g_parity: %s\n", fails ? "FAILED" : "OK");
     return fails ? 1 : 0;
 }
