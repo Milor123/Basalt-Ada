@@ -175,6 +175,8 @@ def mxfp8(plan, ck, name, bases, K, rows):
 def type_bytes(type_name, ne):
     if type_name == "MXFP8":
         return ne[1] * ne[0] // 128 * 132
+    if type_name == "I8_ROWS":
+        return i8_bytes(ne[1], ne[0])
     return None
 
 
@@ -237,8 +239,9 @@ def scale_tiles(sc: np.ndarray) -> np.ndarray:
 # 2 x 2 over two frames, a 32 x 32 position table, a 4,096-wide adapter and the projection to the text width.
 TWR = {"layers": 50, "width": 1536, "ff": 8960, "heads": 16, "proj": 4096, "text": 6656, "grid": 32,
        "patch": 14, "merge": 2, "temporal": 2, "head_dim": 96}
-TOWER_QUANTS = ("mxfp8", "bf16")
-TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": MXFP8}
+TOWER_QUANTS = ("mxfp8", "i8", "bf16")
+I8_ROWS = 47
+TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": MXFP8, "I8_ROWS": I8_ROWS}
 
 
 def neox(x: np.ndarray, hd: int) -> np.ndarray:
@@ -283,7 +286,26 @@ def _matrix_bytes(type_name: str, rows: int, K: int) -> int:
         return rows * (K // 128) * 132
     if type_name == "NVFP4_PLANES":
         return rows * K // 64 * 36
+    if type_name == "I8_ROWS":
+        return i8_bytes(rows, K)
     raise S.ConvertError(f"vision tower matrix type {type_name}")
+
+
+def i8_bytes(rows: int, K: int) -> int:
+    """An int8 row matrix: the codes [rows][K], padded to 16 bytes, then one FP32 scale per row
+    (prefill::i8::plane_bytes)."""
+    return ((rows * K + 15) & ~15) + rows * 4
+
+
+def i8_rows(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """[rows][K] float32 -> int8 codes and one scale a row: s = amax / 127, the codes nearest even clamped to +-127
+    (prefill::i8::quantize's rounding)."""
+    x = np.asarray(x, dtype=np.float32)
+    amax = np.abs(x).max(axis=1)
+    s = (amax / np.float32(127.0)).astype(np.float32)
+    inv = np.where(amax > 0, np.float32(127.0) / np.where(amax > 0, amax, np.float32(1.0)), np.float32(0.0)).astype(np.float32)
+    q = np.clip(np.rint(x * inv[:, None]), -127, 127).astype(np.int8)
+    return q, s
 
 
 def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple], dict]:
@@ -295,6 +317,8 @@ def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple
               the four scale bytes then the 128 codes); v.blk.L.ffn_up as NVFP4_PLANES (type 45) with its tensor scale
               `v.blk.L.ffn_up.scale` (checkpoint_qwen35.fp4q_rows' rounding), the one layer product the encoder reads
               as NVFP4
+      i8      every layer matrix as int8 rows of one scale a row (type 47: the codes [rows][K], padded to 16 bytes,
+              then one FP32 scale a row, s = amax / 127), `museglimmer.vision.i8` set (the engine's int8 product)
       bf16    every tensor BF16, `museglimmer.vision.bf16` set (the engine's BF16 tower, about 3.6 GiB)
 
     The small tensors (patch and position embeddings, norms, biases, adapter, projection) are BF16 in every mode. The
@@ -308,6 +332,8 @@ def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple
     kv = gguf_kv(src.kv, shape)
     if quant == "bf16":
         kv["bf16"] = True
+    elif quant == "i8":
+        kv["i8"] = True
     W, F, P, E, G, PT = shape["width"], shape["ff"], shape["proj"], shape["text"], shape["grid"], shape["patch"]
     items: list[tuple] = []
 
@@ -335,6 +361,15 @@ def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple
                 for r0 in range(0, rows, 1024):
                     yield F8.mxfp8_scaled(m[r0:r0 + 1024], None)
             add(name, "MXFP8", [cols, rows], _matrix_bytes("MXFP8", rows, cols), chunks, how)
+            return
+        if ty == "i8":
+            def i8():
+                m = x()
+                q, s = i8_rows(m)
+                codes = np.ascontiguousarray(q).tobytes()
+                pad = _matrix_bytes("I8_ROWS", rows, cols) - len(codes) - rows * 4
+                yield codes + b"\0" * pad + np.ascontiguousarray(s, dtype="<f4").tobytes()
+            add(name, "I8_ROWS", [cols, rows], _matrix_bytes("I8_ROWS", rows, cols), i8, how)
             return
         if rows % 128:
             raise S.ConvertError(f"{name}: {rows} rows is not a whole number of 128-row NVFP4 tiles")

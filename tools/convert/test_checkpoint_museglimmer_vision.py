@@ -178,5 +178,112 @@ class MuseGlimmerVisionConvertTest(unittest.TestCase):
             self.assertIn("NaN", r.stdout + r.stderr)
 
 
+class I8Tower(unittest.TestCase):
+    """gguf_tower's int8 mode: every layer matrix as int8 rows of one scale a row (type 47), rounded to amax / 127
+    with the codes nearest even clamped to +-127, and the rest BF16 as in every mode."""
+
+    SHAPE = {"layers": 1, "width": 192, "ff": 256, "heads": 2, "proj": 128, "text": 128, "grid": 2,
+             "patch": 2, "merge": 2, "temporal": 2, "head_dim": 96}
+
+    def source(self):
+        S = self.SHAPE
+        W, F, P, E, G, PT = S["width"], S["ff"], S["proj"], S["text"], S["grid"], S["patch"]
+        rng = np.random.default_rng(5)
+        self.matrices = {}
+
+        def rand(shape):
+            return (rng.standard_normal(shape) * 0.1).astype(np.float32)
+
+        tens = {}
+        tens["v.patch_embd.weight"] = rand((PT, PT, 3, W))
+        tens["v.patch_embd.weight.1"] = rand((PT, PT, 3, W))
+        tens["v.position_embd.weight"] = rand((W, G * G))
+        tens["mm.0.weight"] = rand((4 * W, P))
+        tens["mm.1.weight"] = rand((P, P))
+        tens["mm.2.weight"] = rand((P, E))
+        for pp in ("pre", "post"):
+            for ss in ("weight", "bias"):
+                tens[f"v.{pp}_ln.{ss}"] = rand((W,))
+        for n in ("attn_q", "attn_k", "attn_v", "attn_out"):
+            tens[f"v.blk.0.{n}.weight"] = rand((W, W))
+            tens[f"v.blk.0.{n}.bias"] = rand((W,))
+        tens["v.blk.0.attn_out.weight"] = rand((W, W))
+        tens["v.blk.0.ffn_up.weight"] = rand((W, F))
+        tens["v.blk.0.ffn_up.bias"] = rand((F,))
+        tens["v.blk.0.ffn_down.weight"] = rand((F, W))
+        tens["v.blk.0.ffn_down.bias"] = rand((W,))
+        for n in ("ln1", "ln2"):
+            for ss in ("weight", "bias"):
+                tens[f"v.blk.0.{n}.{ss}"] = rand((W,))
+        kv = {"clip.vision.projector_type": "muse-glimmer-1.5", "clip.vision.embedding_length": W,
+              "clip.vision.feed_forward_length": F, "clip.vision.attention.head_count": S["heads"],
+              "clip.vision.block_count": S["layers"], "clip.vision.patch_size": PT,
+              "clip.vision.spatial_merge_size": S["merge"], "clip.vision.projection_dim": E,
+              "clip.vision.attention.layer_norm_epsilon": 1e-5}
+
+        class Source:
+            def __init__(self, kv, tens, shape):
+                self.kv, self.t, self.shape = kv, tens, shape
+
+            def need(self, name, *shape):
+                t = self.t[name]
+                if list(t.shape) != [int(x) for x in shape]:
+                    raise AssertionError(f"{name}: {t.shape} vs {shape}")
+                return name
+
+            def values(self, name):
+                return self.t[name]
+
+        return Source(kv, tens, S)
+
+    def item(self, items, name):
+        for it in items:
+            if it[0] == name:
+                return it
+        raise AssertionError(f"no item {name}")
+
+    def test_i8_rows_and_scales(self):
+        src = self.source()
+        items, kv = MV.gguf_tower(src, "i8", self.SHAPE)
+        self.assertTrue(kv["i8"] and not kv.get("bf16"))
+        S = self.SHAPE
+        for name, rows, K in (("v.blk.0.attn_qkv.weight", 3 * S["width"], S["width"]),
+                              ("v.blk.0.attn_out.weight", S["width"], S["width"]),
+                              ("v.blk.0.ffn_up.weight", S["ff"], S["width"]),
+                              ("v.blk.0.ffn_down.weight", S["width"], S["ff"])):
+            it = self.item(items, name)
+            self.assertEqual(it[1], "I8_ROWS")
+            self.assertEqual(it[2], [K, rows])
+            self.assertEqual(it[3], MV.i8_bytes(rows, K))
+            blob = np.frombuffer(b"".join(it[4]()), np.uint8)
+            self.assertEqual(blob.size, MV.i8_bytes(rows, K))
+            codes = blob[:rows * K].view(np.int8).reshape(rows, K)
+            sc = blob[(rows * K + 15) & ~15:].view("<f4").reshape(rows)
+            if name.endswith("attn_qkv.weight"):
+                q, k, v = (src.values(f"v.blk.0.attn_{n}.weight").reshape(S["width"], S["width"])
+                           for n in ("q", "k", "v"))
+                x = np.concatenate([MV.neox(q, S["head_dim"]), MV.neox(k, S["head_dim"]), v])
+            elif name.endswith("ffn_up.weight"):
+                x = src.values(name).reshape(S["ff"], S["width"])
+            elif name.endswith("ffn_down.weight"):
+                x = src.values(name).reshape(S["width"], S["ff"])
+            else:
+                x = src.values(name).reshape(S["width"], S["width"])
+            x = np.asarray(x, dtype=np.float32)
+            want_s = (np.abs(x).max(axis=1) / np.float32(127)).astype(np.float32)
+            np.testing.assert_array_equal(sc, want_s)
+            want_q = np.clip(np.rint(x / np.where(want_s > 0, want_s, 1)[:, None]), -127, 127).astype(np.int8)
+            np.testing.assert_array_equal(codes, want_q)
+
+    def test_the_small_tensors_stay_bf16(self):
+        items, _ = MV.gguf_tower(self.source(), "i8", self.SHAPE)
+        for name in ("v.patch_embd", "v.projection", "v.blk.0.attn_qkv.bias", "v.blk.0.ln1.weight"):
+            self.assertEqual(self.item(items, name)[1], "BF16")
+
+    def test_an_unknown_quant_is_refused(self):
+        with self.assertRaises(MV.S.ConvertError):
+            MV.gguf_tower(self.source(), "q4", self.SHAPE)
+
+
 if __name__ == "__main__":
     unittest.main()

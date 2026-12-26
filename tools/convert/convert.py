@@ -738,9 +738,10 @@ def main():
     ap.add_argument("--vision-from", metavar="DIR|FILE", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release "
                     "whose vision tower the 8-bit pack carries, byte for byte; with a Loyal Puli --checkpoint: a Muse "
                     "Glimmer 1.5 clip mmproj GGUF the pack's vision tower is converted from")
-    ap.add_argument("--vision-quant", choices=("mxfp8", "bf16"), help="a Muse Glimmer vision tower's layer matrices as "
-                    "MXFP8 (type 46 codes with a power-of-two scale per 32 values) or BF16 (the unquantized tower); the "
-                    "default is mxfp8 for a Loyal Puli --checkpoint and bf16 for the museglimmer --gguf route")
+    ap.add_argument("--vision-quant", choices=("mxfp8", "i8", "bf16"), help="a Muse Glimmer vision tower's layer matrices as "
+                    "MXFP8 (type 46 codes with a power-of-two scale per 32 values), int8 rows with one FP32 scale a row "
+                    "(type 47, the int8 tensor-core product) or BF16 (the unquantized tower); the default is mxfp8 for a "
+                    "Loyal Puli --checkpoint and bf16 for the museglimmer --gguf route")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")

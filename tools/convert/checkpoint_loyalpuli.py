@@ -59,7 +59,7 @@ SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}
          r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 TYPE_ID = {"F32": 0, "Q4_0": 2, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "NVFP4_PLANES": 45, "MXFP8": 46,
-           "TQ1_G": 144}
+           "I8_ROWS": 47, "TQ1_G": 144}
 TQ1_BLOCK = 58          # bytes of a 256-value TQ1_G block
 GAIN_LUT = np.array([0.62, 0.86, 1.12, 1.48], np.float32)
 
