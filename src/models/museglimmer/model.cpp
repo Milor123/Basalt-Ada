@@ -540,11 +540,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                                                            models::kMuseglimmerReserve.mib, 0);
         const int slots = std::max(req.sessions, 1);
         const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-        const int64_t stage_cells = !cut_.split() && kv_ != KvType::F16 ? want : 0;   // what the prompt buffers lend the pictures
         const uint64_t need = shared_bytes(g, want, kv_, slots, draft, pack_.has_stq, pack_.mx8, kRows) +
-                              (uint64_t) reserve.mib * kMiB + vision_room(pack_, req.vision, draft, stage_cells) +
-                              conversation_budget(pack_, want, kv_, slots, draft, gran) +
-                              slot_room(g, req.sessions, kv_, draft);
+                              (uint64_t) reserve.mib * kMiB +   // the pictures lend the prompt buffers of the staged cells
+                              vision_room(pack_, req.vision, draft, !cut_.split() && kv_ != KvType::F16 ? want : 0) +
+                              conversation_budget(pack_, want, kv_, slots, draft, gran) + slot_room(g, req.sessions, kv_, draft);
         uint64_t weights = card_weights(pack_, want, draft) + ablation_bytes;
         const uint64_t pinned = place_native(pack_, free, need, mapped_budget(platform::available_memory(), req.resident_budget),
                                              weights, &mapped_);
