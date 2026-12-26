@@ -310,13 +310,11 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
             !read(p + "ffn_down.weight", g.bf16 ? kTypeBF16 : g.i8 ? kTypeI8 : kTypeMxfp8, g.bf16 ? (uint64_t) W * F * 2 : g.i8 ? i8_bytes(W, F) : mx8_bytes(W, F), b + ls.down, false) ||
             !read(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, b + ls.down_b, true))
             return false;
-        if (!g.bf16 && !g.i8) {
-            if (!std::isfinite(s2) || s2 <= 0.f) {
-                err = p + "ffn_up.scale is not a positive number";
-                return false;
-            }
-            m->up_scale[(size_t) l] = s2;
+        if (!g.i8 && (!std::isfinite(s2) || s2 <= 0.f)) {
+            err = p + "ffn_up.scale is not a positive number";
+            return false;
         }
+        m->up_scale[(size_t) l] = s2;
     }
     return true;
 }

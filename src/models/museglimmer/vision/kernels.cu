@@ -152,7 +152,7 @@ __global__ void ln_i8_k(const float* x, const float* w, const float* b, int W, f
         for (int j = 0; j < 4; ++j) v[j] = (xr[c + j] - mean) * inv * w[c + j] + b[c + j];
         basalt::prefill::i8::codes4(codes + (size_t) r * W + c, v[0], v[1], v[2], v[3], sinv);
     }
-    if (threadIdx.x == 0) *scale = basalt::prefill::i8::row_scale(amax);
+    if (threadIdx.x == 0) scale[r] = basalt::prefill::i8::row_scale(amax);
 }
 
 __global__ void i8_rows_k(const float* x, const float* bias, bool gelu, int cols, int ld, int8_t* codes, float* scale) {
@@ -178,7 +178,7 @@ __global__ void i8_rows_k(const float* x, const float* bias, bool gelu, int cols
         }
         basalt::prefill::i8::codes4(codes + (size_t) r * cols + c, v[0], v[1], v[2], v[3], inv);
     }
-    if (threadIdx.x == 0) *scale = basalt::prefill::i8::row_scale(amax);
+    if (threadIdx.x == 0) scale[r] = basalt::prefill::i8::row_scale(amax);
 }
 
 __global__ void mx8_k(const float* x, const float* bias, bool gelu, int cols, int ld, uint8_t* codes, uint8_t* scales) {
