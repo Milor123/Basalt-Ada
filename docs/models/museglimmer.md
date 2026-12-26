@@ -96,9 +96,9 @@ of 96, 8,960-wide MLP, 14-pixel patches merged 2 × 2 over two frames, a 32 × 3
 and the projection to 6,656. `mxfp8` stores the attention projections and `ffn_down` as MXFP8 (type 46: an E8M0 scale per
 32 values, E4M3 codes), `ffn_up` as the release's NVFP4_PLANES (type 45) with its tensor scale, and the small tensors
 BF16: 1.61 GiB, staged in page-locked RAM and read over the bus while an image is encoded. `i8` stores every layer matrix as
-int8 rows with one FP32 scale a row (type 47, `museglimmer.vision.i8`): 1.86 GiB. `bf16` stores every tower matrix as BF16
-(3.58 GiB) and is the pack the parity tool holds the other towers' rows against. The projector's interleaved rotary pairs
-are put back in the release's order for the query and key rows of `attn_qkv` (the value half of its bias stays as stored).
+int8 rows with one FP32 scale a row (type 47): 1.86 GiB. `bf16` stores every tower matrix as BF16 (3.58 GiB) and is the pack
+the parity tool holds the other towers' rows against. The projector's interleaved rotary pairs are put back in the
+release's order for the query and key rows of `attn_qkv` (the value half of its bias stays as stored).
 
 ## Architecture
 
