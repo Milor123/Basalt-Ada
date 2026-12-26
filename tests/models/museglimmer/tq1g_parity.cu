@@ -119,8 +119,7 @@ void cols_case(int rows, int K, std::mt19937& g) {
         w[b * 58 + 57] = (uint8_t) (120 + (g() % 16));
     }
     const int counts[] = {1, 8, 17, 40};
-    const int cmax = 40;
-    std::vector<uint8_t> xq((size_t) cmax * xb * 36);
+    const int cmax = 40;    std::vector<uint8_t> xq((size_t) cmax * xb * 36);
     for (int c = 0; c < cmax; ++c) {
         std::uniform_int_distribution<int> q(-127, 127);
         const float d = 0.011f + 0.001f * (float) (c % 7);
@@ -247,6 +246,8 @@ int main() {
     dot_case(16, 512, g);
     dot_case(4, 6656, g);
     cols_case(16, 1024, g);
+    cols_case(1536, 1024, g);   // n_out >= 1024: the rows-a-warp kernel takes ncols 5..8 and past 16
+    cols_case(1029, 1024, g);   // an odd row count: the last row group's rows past n_out
     rot_case(2, 512);
     rot_case(3, 6656);
     std::printf("tq1g_parity: %s\n", fails ? "FAILED" : "OK");

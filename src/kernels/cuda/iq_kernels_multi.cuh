@@ -220,6 +220,57 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
     }
 }
 
+// TQ1_G with R rows a warp and NC columns a pass: the Split's decode once per row and its apply per column, with
+// one activation read serving every row of the group (the same load, apply, accumulation and warp_sum order as
+// mmvq_multi_kernel, so a column is bitwise that kernel's).  A ternary pass is bound by the q8_1 activation
+// traffic (36 B per 32 MACs), which R rows a warp divide by R.
+template<int NC, int R>
+__global__ void __launch_bounds__(128) mmvq_tq1g_rows_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
+                                                            const block_q8_1* __restrict__ x, float* __restrict__ y,
+                                                            int n_in, int n_out, int ncols) {
+    using F = Fmt<144>;
+    using S = Split<144>;
+    pdl_wait();
+    const int row0 = (blockIdx.x * 4 + threadIdx.y) * R;
+    if (row0 >= n_out) return;
+    const int lane = threadIdx.x;
+    const int nb = n_in / F::qk, xb = n_in / 32;
+    const uint8_t* wr[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) wr[r] = w + (size_t) min(row0 + r, n_out - 1) * row_bytes;
+    for (int c0 = 0; c0 < ncols; c0 += NC) {
+        const int n = min(NC, ncols - c0);
+        int off[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) off[c] = (c0 + min(c, n - 1)) * xb;
+        float s[R][NC];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) s[r][c] = 0.0f;
+        for (int k = lane; k < nb * F::ipb; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            typename S::W wv[R];
+#pragma unroll
+            for (int r = 0; r < R; ++r) wv[r] = S::template load<false>(wr[r], kbx, iqs);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < n)
+#pragma unroll
+                    for (int r = 0; r < R; ++r)
+                        s[r][c] += S::apply(wv[r], x + off[c] + kbx * (F::qk / 32), iqs);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (!(c < n)) continue;
+                const float v = warp_sum(s[r][c]);
+                if (lane == c && row0 + r < n_out) y[(size_t) (c0 + c) * n_out + row0 + r] = v;
+            }
+    }
+}
+
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 

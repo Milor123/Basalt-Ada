@@ -137,6 +137,19 @@ int mmvq_mma_sms() {
 // more than it saved there, while the grouped expert kernels gain (bitwise the same either way).
 constexpr bool g_stage_grid_mmvq = false;
 
+// TQ1_G through mmvq_tq1g_rows_kernel: rows a warp share one activation read, the same bits as the multi kernels (the
+// same Split load, apply, accumulate and warp_sum order).  A ternary pass is bound by the q8_1 activation traffic
+// (36 B per 32 MACs), which the rows divide; one to four columns did not pay, and a row count too small for the card
+// loses more blocks than the sharing gains.
+bool tq1g_rows_pay(int ncols, int n_out) { return ncols >= 5 && n_out >= 1024; }
+
+template<int NC, int R>
+void launch_tq1g_rows(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
+                      cudaStream_t s) {
+    launch_pdl(mmvq_tq1g_rows_kernel<NC, R>, dim3((unsigned) ((n_out + 4 * R - 1) / (4 * R))), dim3(32, 4), 0, s, W, rb, X,
+               y, n_in, n_out, ncols);
+}
+
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s) {
@@ -181,7 +194,10 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
         else if constexpr (TY == 144) {
             // a ternary pass decodes its block and reads its scales once for every column it takes, so wider passes
             // amortize the decode; a column's arithmetic does not depend on the pass width (the same bits)
-            if (ncols <= 8) go(mmvq_multi_kernel<TY, 8>);
+            if (tq1g_rows_pay(ncols, n_out)) {
+                if (ncols <= 8) launch_tq1g_rows<8, 3>(W, rb, X, y, n_in, n_out, ncols, s);
+                else launch_tq1g_rows<16, 2>(W, rb, X, y, n_in, n_out, ncols, s);
+            } else if (ncols <= 8) go(mmvq_multi_kernel<TY, 8>);
             else if (ncols <= 16) go(mmvq_multi_kernel<TY, 16>);
             else go(mmvq_multi_kernel<TY, 32>);
         } else go(mmvq_multi_kernel<TY, 8>);   // 8 at a time past 8
