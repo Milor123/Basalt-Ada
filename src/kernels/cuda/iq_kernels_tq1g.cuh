@@ -54,16 +54,23 @@ __device__ __forceinline__ void tq1_g_chunk_words(const uint16_t* __restrict__ q
     for (int k = 0; k < 4; ++k) w[k] = tq1_g_digit_word(tq1_g_word(q + 2 * k, q + 2 * k + 1), p);
 }
 
+// The chunk's 16 bytes and its per-word level, picked without a branch: the sixteen bytes a chunk reads are the same
+// words whichever of the three kinds it is, so the source pointer and the digit level are selects, not a control-flow
+// ladder (a warp's 32 lanes take different chunks at once: the ladder cost 1.5x the whole mat-vec).  Chunk 15 reads
+// qh with stride 0 (the same four-byte word every time) and level 3^k; chunks 10..14 read qs[32..47] at level
+// 3^(c - 10); chunks 0..9 read qs[16 (c & 1)..] at level 3^(c >> 1).  Same bytes, same words, same trits.
 __device__ __forceinline__ void tq1_g_chunk(const block_tq1_g* b, int c, int (&w)[4]) {
     static constexpr uint8_t kPow3[5] = {1, 3, 9, 27, 81};
-    if (c < 10) {
-        tq1_g_chunk_words(reinterpret_cast<const uint16_t*>(b->qs + 16 * (c & 1)), kPow3[c >> 1], w);
-    } else if (c < 15) {
-        tq1_g_chunk_words(reinterpret_cast<const uint16_t*>(b->qs + 32), kPow3[c - 10], w);
-    } else {
-        const uint32_t qh = tq1_g_word(reinterpret_cast<const uint16_t*>(b->qh), reinterpret_cast<const uint16_t*>(b->qh) + 1);
+    const bool last = c >= 15;
+    const bool hi = c >= 10;
+    const uint16_t* q = last ? reinterpret_cast<const uint16_t*>(b->qh)
+                             : reinterpret_cast<const uint16_t*>(b->qs + (hi ? 32 : 16 * (c & 1)));
+    const int stride = last ? 0 : 2;
+    const int level = kPow3[hi ? (c - 10) : (c >> 1)];
 #pragma unroll
-        for (int k = 0; k < 4; ++k) w[k] = tq1_g_digit_word(qh, kPow3[k]);
+    for (int k = 0; k < 4; ++k) {
+        const int q0 = k * stride;
+        w[k] = tq1_g_digit_word(tq1_g_word(q + q0, q + q0 + 1), last ? kPow3[k] : level);
     }
 }
 
