@@ -66,7 +66,8 @@ __device__ __forceinline__ void tq1_g_chunk(const block_tq1_g* b, int c, int (&w
     const uint16_t* q = last ? reinterpret_cast<const uint16_t*>(b->qh)
                              : reinterpret_cast<const uint16_t*>(b->qs + (hi ? 32 : 16 * (c & 1)));
     const int stride = last ? 0 : 2;
-    const int level = kPow3[hi ? (c - 10) : (c >> 1)];
+    // chunk 15 reads qh and takes kPow3[k] per word instead: the select keeps the lookup in range
+    const int level = last ? 1 : kPow3[hi ? (c - 10) : (c >> 1)];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int q0 = k * stride;
