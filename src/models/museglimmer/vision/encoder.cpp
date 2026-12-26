@@ -3,6 +3,7 @@
 
 #include "basalt/platform/file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/museglimmer/vision/kernels.hpp"
@@ -18,10 +19,11 @@
 namespace basalt::models::museglimmer::vision {
 
 namespace mx = basalt::prefill::mxfp8;
+namespace i8 = basalt::prefill::i8;
 
 namespace {
 
-constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46;
+constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4 = 45, kTypeMxfp8 = 46, kTypeI8 = 47;
 constexpr int kPatchRow = 2 * 3 * 14 * 14;
 constexpr int kChunk = 2048;                    // rows of a product's chunk
 constexpr int kWindow = 32;                      // patches a window side
@@ -30,6 +32,7 @@ constexpr uint64_t kCublasWorkspace = 32ull << 20;
 uint64_t align(uint64_t v) { return (v + 255) & ~255ull; }
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (K / 128) * 132; }
 uint64_t planes_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * K / 2 + (uint64_t) rows * K / 16; }
+uint64_t i8_bytes(int64_t rows, int64_t K) { return (uint64_t) i8::plane_bytes(rows, K); }
 
 bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
@@ -110,7 +113,7 @@ struct ImageEncoder::Impl {
         r.globals = take(g_bytes);
         r.layer[0] = take(ls.bytes);
         r.layer[1] = take(ls.bytes);
-        r.fc1w = g.bf16 ? nullptr : (uint16_t*) take((uint64_t) F * W * 2);
+        r.fc1w = g.bf16 || g.i8 ? nullptr : (uint16_t*) take((uint64_t) F * W * 2);
         r.x = (float*) take((uint64_t) n * W * 4);
         r.big1_bytes = std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
                                  (uint64_t) m * 4 * W * 2});
@@ -119,7 +122,7 @@ struct ImageEncoder::Impl {
         r.big2 = take(r.big2_bytes);
         const int wide = std::max(3 * W, F);
         r.cbuf = (float*) take((uint64_t) kChunk * wide * 4);
-        r.act = g.bf16 ? nullptr : take(mx::act_bytes(kChunk, std::max(W, F)));
+        r.act = g.bf16 ? nullptr : take(g.i8 ? i8::plane_bytes(kChunk, std::max(W, F)) : mx::act_bytes(kChunk, std::max(W, F)));
         r.hb = (uint16_t*) take((uint64_t) kChunk * std::max(W, F) * 2);
         r.rgb = take((uint64_t) 2 * n * 14 * 14 * 3);
         r.order = (int32_t*) take((uint64_t) n * 4);
@@ -239,13 +242,13 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     ls.ln1b = slice((uint64_t) W * 4);
     ls.ln2w = slice((uint64_t) W * 4);
     ls.ln2b = slice((uint64_t) W * 4);
-    ls.qkv = slice(g.bf16 ? (uint64_t) 3 * W * W * 2 : mx8_bytes(3 * W, W));
+    ls.qkv = slice(g.bf16 ? (uint64_t) 3 * W * W * 2 : g.i8 ? i8_bytes(3 * W, W) : mx8_bytes(3 * W, W));
     ls.qkv_b = slice((uint64_t) 3 * W * 4);
-    ls.out = slice(g.bf16 ? (uint64_t) W * W * 2 : mx8_bytes(W, W));
+    ls.out = slice(g.bf16 ? (uint64_t) W * W * 2 : g.i8 ? i8_bytes(W, W) : mx8_bytes(W, W));
     ls.out_b = slice((uint64_t) W * 4);
-    ls.up = slice(g.bf16 ? (uint64_t) F * W * 2 : planes_bytes(F, W));
+    ls.up = slice(g.bf16 ? (uint64_t) F * W * 2 : g.i8 ? i8_bytes(F, W) : planes_bytes(F, W));
     ls.up_b = slice((uint64_t) F * 4);
-    ls.down = slice(g.bf16 ? (uint64_t) W * F * 2 : mx8_bytes(W, F));
+    ls.down = slice(g.bf16 ? (uint64_t) W * F * 2 : g.i8 ? i8_bytes(W, F) : mx8_bytes(W, F));
     ls.down_b = slice((uint64_t) W * 4);
     ls.bytes = o;
     return globals;
@@ -297,21 +300,23 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
             !read(p + "ln1.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln1b, true) ||
             !read(p + "ln2.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln2w, true) ||
             !read(p + "ln2.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln2b, true) ||
-            !read(p + "attn_qkv.weight", g.bf16 ? kTypeBF16 : kTypeMxfp8, g.bf16 ? (uint64_t) 3 * W * W * 2 : mx8_bytes(3 * W, W), b + ls.qkv, false) ||
+            !read(p + "attn_qkv.weight", g.bf16 ? kTypeBF16 : g.i8 ? kTypeI8 : kTypeMxfp8, g.bf16 ? (uint64_t) 3 * W * W * 2 : g.i8 ? i8_bytes(3 * W, W) : mx8_bytes(3 * W, W), b + ls.qkv, false) ||
             !read(p + "attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, b + ls.qkv_b, true) ||
-            !read(p + "attn_out.weight", g.bf16 ? kTypeBF16 : kTypeMxfp8, g.bf16 ? (uint64_t) W * W * 2 : mx8_bytes(W, W), b + ls.out, false) ||
+            !read(p + "attn_out.weight", g.bf16 ? kTypeBF16 : g.i8 ? kTypeI8 : kTypeMxfp8, g.bf16 ? (uint64_t) W * W * 2 : g.i8 ? i8_bytes(W, W) : mx8_bytes(W, W), b + ls.out, false) ||
             !read(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, b + ls.out_b, true) ||
-            !read(p + "ffn_up.weight", g.bf16 ? kTypeBF16 : kTypeNvfp4, g.bf16 ? (uint64_t) F * W * 2 : planes_bytes(F, W), b + ls.up, false) ||
-            (!g.bf16 && !read(p + "ffn_up.scale", kTypeF32, 4, (uint8_t*) &s2, false)) ||
+            !read(p + "ffn_up.weight", g.bf16 ? kTypeBF16 : g.i8 ? kTypeI8 : kTypeNvfp4, g.bf16 ? (uint64_t) F * W * 2 : g.i8 ? i8_bytes(F, W) : planes_bytes(F, W), b + ls.up, false) ||
+            (!g.bf16 && !g.i8 && !read(p + "ffn_up.scale", kTypeF32, 4, (uint8_t*) &s2, false)) ||
             !read(p + "ffn_up.bias", kTypeBF16, (uint64_t) F * 2, b + ls.up_b, true) ||
-            !read(p + "ffn_down.weight", g.bf16 ? kTypeBF16 : kTypeMxfp8, g.bf16 ? (uint64_t) W * F * 2 : mx8_bytes(W, F), b + ls.down, false) ||
+            !read(p + "ffn_down.weight", g.bf16 ? kTypeBF16 : g.i8 ? kTypeI8 : kTypeMxfp8, g.bf16 ? (uint64_t) W * F * 2 : g.i8 ? i8_bytes(W, F) : mx8_bytes(W, F), b + ls.down, false) ||
             !read(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, b + ls.down_b, true))
             return false;
-        if (!std::isfinite(s2) || s2 <= 0.f) {
-            err = p + "ffn_up.scale is not a positive number";
-            return false;
+        if (!g.bf16 && !g.i8) {
+            if (!std::isfinite(s2) || s2 <= 0.f) {
+                err = p + "ffn_up.scale is not a positive number";
+                return false;
+            }
+            m->up_scale[(size_t) l] = s2;
         }
-        m->up_scale[(size_t) l] = s2;
     }
     return true;
 }
@@ -488,6 +493,12 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
         p.ld_dst = w_rows;
         mx::run(p, s);
     };
+    // dst[rows][w_rows] = the int8 matrix w [w_rows][K] (codes, then one scale a row) against the int8 plane r.act
+    auto i8p = [&](const uint8_t* w, int w_rows, int K, int rows, float* dst) {
+        const i8::Segment seg{(const int8_t*) w, w_rows, dst, w_rows, i8::plane_scales(const_cast<uint8_t*>(w), w_rows, K)};
+        i8::gemm_segmented(&seg, 1, K, r.act, rows, i8::Epilogue::Store, s);
+        ok = ok && cuda_ok(cudaGetLastError(), "an encoder product", err);
+    };
 
     const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
@@ -536,6 +547,9 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
             if (g.bf16) {
                 launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.hb, s);
                 if (!linear(r.hb, L + m.ls.qkv, r.cbuf, rc, W, 3 * W, CUDA_R_16BF, CUDA_R_16BF, 1.f)) break;
+            } else if (g.i8) {
+                launch_ln_i8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
+                i8p(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
             } else {
                 launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
                 mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
@@ -549,6 +563,9 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
             if (g.bf16) {
                 basalt::kernels::to_bf16(att + (size_t) r0 * W, r.hb, (int64_t) rc * W, s);
                 if (!linear(r.hb, L + m.ls.out, r.cbuf, rc, W, W, CUDA_R_16BF, CUDA_R_16BF, 1.f)) break;
+            } else if (g.i8) {
+                launch_i8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
+                i8p(L + m.ls.out, W, W, rc, r.cbuf);
             } else {
                 launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
                 mx8(L + m.ls.out, W, W, rc, r.cbuf);
@@ -556,9 +573,17 @@ bool ImageEncoder::run(const Rgb& a, const Rgb* b, int pool, std::vector<float>&
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
         // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
-        if (!g.bf16) launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
+        if (!g.bf16 && !g.i8) launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
         for (int r0 = 0; ok && r0 < n; r0 += kChunk) {
             const int rc = std::min(kChunk, n - r0);
+            if (g.i8) {
+                launch_ln_i8(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.act, s);
+                i8p(L + m.ls.up, F, W, rc, r.cbuf);
+                launch_i8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
+                i8p(L + m.ls.down, W, F, rc, r.cbuf);
+                launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
+                continue;
+            }
             launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
             if (!linear(r.hb, g.bf16 ? (const void*) (L + m.ls.up) : r.fc1w, r.cbuf, rc, W, F, CUDA_R_16BF, CUDA_R_16BF, m.up_scale[(size_t) l])) break;
             if (g.bf16) {

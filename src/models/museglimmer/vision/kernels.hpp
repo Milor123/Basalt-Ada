@@ -26,6 +26,12 @@ void launch_ln_mx8(const float* x, const float* w, const float* b, int rows, int
 /// LayerNorm of `rows` rows of x as bf16 rows of W.
 void launch_ln_bf16(const float* x, const float* w, const float* b, int rows, int W, float eps, uint16_t* y, cudaStream_t s);
 
+/// LayerNorm of `rows` rows of x (fp32 [rows][W]) rounded into an int8 plane `act` of `rows` rows (prefill/i8_gemm.hpp:
+/// codes [rows][W], then one fp32 scale per row).
+void launch_ln_i8(const float* x, const float* w, const float* b, int rows, int W, float eps, void* act, cudaStream_t s);
+/// `rows` fp32 rows of `cols` (ld apart) rounded into an int8 plane of `rows` rows, optionally after + bias and the erf GELU.
+void launch_i8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s);
+
 /// `rows` fp32 rows of `cols` (ld apart) rounded into MXFP8 planes of `rows` rows, optionally after + bias and the erf GELU.
 void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s);
 

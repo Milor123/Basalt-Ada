@@ -2,6 +2,9 @@
 // flash attention (heads of 96, a block table of windows and frames, fp32 out).
 #include "models/museglimmer/vision/kernels.hpp"
 
+#include "basalt/prefill/i8_gemm.hpp"
+#include "basalt/prefill/i8_rows.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -131,6 +134,51 @@ __global__ void ln_bf16_k(const float* x, const float* w, const float* b, int W,
     float mean, inv;
     row_stats(xr, W, eps, mean, inv, sh);
     for (int c = threadIdx.x; c < W; c += kThreads) y[(size_t) r * W + c] = __float2bfloat16_rn((xr[c] - mean) * inv * w[c] + b[c]);
+}
+
+__global__ void ln_i8_k(const float* x, const float* w, const float* b, int W, float eps, int8_t* codes, float* scale) {
+    __shared__ float sh[kThreads / 32];
+    __shared__ float red[kThreads / 32];
+    const int r = blockIdx.x;
+    const float* xr = x + (size_t) r * W;
+    float mean, inv;
+    row_stats(xr, W, eps, mean, inv, sh);
+    float amax = 0.f;
+    for (int c = threadIdx.x; c < W; c += kThreads) amax = fmaxf(amax, fabsf((xr[c] - mean) * inv * w[c] + b[c]));
+    amax = basalt::prefill::i8::block_amax<kThreads>(amax, red);
+    const float sinv = basalt::prefill::i8::row_inv(amax);
+    for (int c = threadIdx.x * 4; c < W; c += kThreads * 4) {
+        float v[4];
+        for (int j = 0; j < 4; ++j) v[j] = (xr[c + j] - mean) * inv * w[c + j] + b[c + j];
+        basalt::prefill::i8::codes4(codes + (size_t) r * W + c, v[0], v[1], v[2], v[3], sinv);
+    }
+    if (threadIdx.x == 0) *scale = basalt::prefill::i8::row_scale(amax);
+}
+
+__global__ void i8_rows_k(const float* x, const float* bias, bool gelu, int cols, int ld, int8_t* codes, float* scale) {
+    __shared__ float red[kThreads / 32];
+    const int r = blockIdx.x;
+    const float* xr = x + (size_t) r * ld;
+    float amax = 0.f;
+    for (int c = threadIdx.x; c < cols; c += kThreads) {
+        float v = xr[c];
+        if (bias) v += bias[c];
+        if (gelu) v = gelu_erf(v);
+        amax = fmaxf(amax, fabsf(v));
+    }
+    amax = basalt::prefill::i8::block_amax<kThreads>(amax, red);
+    const float inv = basalt::prefill::i8::row_inv(amax);
+    for (int c = threadIdx.x * 4; c < cols; c += kThreads * 4) {
+        float v[4];
+        for (int j = 0; j < 4; ++j) {
+            float t = xr[c + j];
+            if (bias) t += bias[c + j];
+            if (gelu) t = gelu_erf(t);
+            v[j] = t;
+        }
+        basalt::prefill::i8::codes4(codes + (size_t) r * cols + c, v[0], v[1], v[2], v[3], inv);
+    }
+    if (threadIdx.x == 0) *scale = basalt::prefill::i8::row_scale(amax);
 }
 
 __global__ void mx8_k(const float* x, const float* bias, bool gelu, int cols, int ld, uint8_t* codes, uint8_t* scales) {
@@ -380,6 +428,15 @@ void launch_ln_bf16(const float* x, const float* w, const float* b, int rows, in
 void launch_mx8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s) {
     uint8_t* codes = (uint8_t*) act;
     if (rows > 0) mx8_k<<<rows, kThreads, 0, s>>>(x, bias, gelu, cols, ld, codes, codes + (size_t) rows * cols);
+}
+
+void launch_ln_i8(const float* x, const float* w, const float* b, int rows, int W, float eps, void* act, cudaStream_t s) {
+    if (rows > 0) ln_i8_k<<<rows, kThreads, 0, s>>>(x, w, b, W, eps, (int8_t*) act, basalt::prefill::i8::plane_scales(act, rows, W));
+}
+
+void launch_i8(const float* x, const float* bias, bool gelu, int rows, int cols, int ld, void* act, cudaStream_t s) {
+    if (rows > 0)
+        i8_rows_k<<<rows, kThreads, 0, s>>>(x, bias, gelu, cols, ld, (int8_t*) act, basalt::prefill::i8::plane_scales(act, rows, cols));
 }
 
 void launch_qkv(const float* g, const float* bias, const int32_t* order, const float* inv_freq, int gw, int r0, int rows,

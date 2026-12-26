@@ -23,7 +23,8 @@ namespace basalt::models::museglimmer::vision {
 
 /// The tower's shape (the pack's museglimmer.vision.* keys) and what the text side gives it.
 struct Geometry {
-    bool bf16 = false;   // a GGUF vision tower widened during conversion
+    bool bf16 = false;   // a GGUF vision tower widened to BF16
+    bool i8 = false;     // a GGUF vision tower as int8 rows (one scale a row)
     int layers = 0, width = 0, ff = 0, heads = 0, patch = 14, merge = 2, temporal = 2, grid = 32, proj_hidden = 0;
     int text_width = 0;
     float eps = 1e-5f, theta = 1e4f, text_eps = 1e-5f;

@@ -126,6 +126,7 @@ bool read_geometry(const core::Json& kv, int text_width, float text_eps, Geometr
         return j && j->is_number() ? j->num() : 0.0;
     };
     if (const auto* b = kv.get(A + "bf16")) g.bf16 = b->b;
+    if (const auto* b = kv.get(A + "i8")) g.i8 = b->b;
     g.layers = (int) num("block_count");
     g.width = (int) num("embedding_length");
     g.ff = (int) num("feed_forward_length");
