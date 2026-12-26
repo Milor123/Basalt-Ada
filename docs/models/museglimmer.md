@@ -72,6 +72,11 @@ bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vra
 The pack's `museglimmer.context_length` is the config's `max_position_embeddings` (1,048,576); the author tested 131,072.
 At 6.88 GiB of weights it leaves room for the nvfp4 KV pool to 450K on a 12 GB card.
 
+On one 12 GB RTX 4070 (sm_89, 200 W), `--kv nvfp4 --vram-reserve-mib 128 --ram-reserve-mib 0`, a 167-token prompt and
+128 greedy tokens at `--spec 0`: prefill 166 tokens in 0.87 s and decode 3.6 s (35 tok/s) at a 131K context. A decode
+token reads 5.97 GB of ternary weights; the TQ1_G mat-vec is 25.2 ms of it (229 GB/s against the card's 478 GB/s read
+floor), the 312 rotations 0.56 ms, the q8_1 quantize 0.27 ms and the row scales 0.26 ms (`museglimmer_tq1g_bench`).
+
 `--drafter DIR` adds the matching DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): its NVFP4
 projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. With `--spec 16` the
 drafts cut decode time; the greedy tokens are unchanged.
