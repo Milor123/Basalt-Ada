@@ -85,8 +85,10 @@ unchanged; the same run over 120 paired conversations moved KLD -0.00003 ± 0.00
 points.
 
 `--drafter DIR` adds the matching DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): its NVFP4
-projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. With `--spec 16` the
-drafts cut decode time; the greedy tokens are unchanged.
+projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. On a 239-token prompt,
+400 tokens and 131K/32K context, 400 tokens decoded at 35.6 tok/s with `--spec 0`, 48.0 tok/s at `--spec 8`
+(acc 30%, dl 3.1), 42.5 at 4, 38.1 at 12 and 34.1 at 16; the sampled output is the same at every width and the greedy
+128 tokens at `--spec 8` are the ones `--spec 0` writes.
 
 `--vision-from FILE` (with `--vision-quant mxfp8|bf16`, `mxfp8` by default on this route) adds the Muse Glimmer 1.5 vision tower from a
 clip mmproj GGUF (`clip.vision.projector_type muse-glimmer-1.5`): 50 layers of a 1,536-wide ViT (16 heads of 96, 8,960-wide
