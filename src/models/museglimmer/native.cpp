@@ -49,15 +49,16 @@ void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, 
                    const bk::wgemm::Workspace& ws, cudaStream_t st) {
     float* g = ws.partial;
     float* u = g + gate.rows * rows;
-    // a TQ1_G gate and up each carry their own per-input-channel scale and rotation: their q8_1 activations differ,
-    // so each takes its own (scratch past the two products' sums: the rotation's fp32 rows, then the blocks)
+    // a TQ1_G matrix carries its own per-input-channel scale and rotation, so a TQ1_G gate and a TQ1_G up get two
+    // different q8_1 activations and a plain up cannot reuse a TQ1_G gate's (scratch past the two products' sums: the
+    // rotation's fp32 rows, then the blocks). Only two plain matrices share one pack.
     float* scratch = u + up.rows * rows;
-    const bool tq = gate.tq1g() || up.tq1g();
     const void* qg = gate.tq1g() ? pack_tq1g(gate, act, rows, scratch, st) : pack(act, gate.K, rows, scratch, st);
     product(gate, qg, g, rows, st);
-    const void* qu = up.tq1g() ? pack_tq1g(up, act, rows, scratch, st) : qg;
+    const void* qu = up.tq1g() ? pack_tq1g(up, act, rows, scratch, st)
+                     : gate.tq1g() ? pack(act, up.K, rows, scratch, st)   // its own: the gate's pack is rotated
+                                   : qg;
     product(up, qu, u, rows, st);
-    (void) tq;
     if (bf16) bk::swiglu_bf16(g, u, bf16, rows, gate.rows, gate.rows, st);
     else bk::swiglu_scaled(g, u, nullptr, nullptr, y, rows, gate.rows, gate.rows, st);
 }
