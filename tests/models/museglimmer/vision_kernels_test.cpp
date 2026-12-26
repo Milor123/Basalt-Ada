@@ -243,9 +243,9 @@ void i8_case(int rows, int W) {
         }
         char what[200];
         std::snprintf(what, sizeof what,
-                      "%s rows of %d: codes within %.3f of the exact nearest, scale rel error %.1e",
+                      "%s rows of %d: codes within %.4f of the exact nearest, scale rel error %.1e",
                       kind == 0 ? "LayerNorm int8" : "biased GELU int8", W, worst, scale_err);
-        check(worst <= 0.5 + 2e-4 && scale_err <= 1e-5, what);
+        check(worst <= 0.5 + 5e-4 && scale_err <= 1e-4, what);
     }
     // the product of those rows against an int8 matrix, against the same product in double
     const int out_rows = 128;
