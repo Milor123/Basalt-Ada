@@ -90,14 +90,16 @@ projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector
 (acc 30%, dl 3.1), 42.5 at 4, 38.1 at 12 and 34.1 at 16; the sampled output is the same at every width and the greedy
 128 tokens at `--spec 8` are the ones `--spec 0` writes.
 
-`--vision-from FILE` (with `--vision-quant mxfp8|bf16`, `mxfp8` by default on this route) adds the Muse Glimmer 1.5 vision tower from a
-clip mmproj GGUF (`clip.vision.projector_type muse-glimmer-1.5`): 50 layers of a 1,536-wide ViT (16 heads of 96, 8,960-wide
-MLP, 14-pixel patches merged 2 × 2 over two frames, a 32 × 32 position table), its 4,096-wide adapter and the projection
-to 6,656. `mxfp8` stores the attention projections and `ffn_down` as MXFP8 (type 46: an E8M0 scale per 32 values, E4M3
-codes), `ffn_up` as the release's NVFP4_PLANES (type 45) with its tensor scale, and the small tensors BF16: 1.61 GiB,
-staged in page-locked RAM and read over the bus while an image is encoded. `bf16` stores every tower matrix as BF16
-(3.58 GiB) and is the pack the parity tool holds the MXFP8 rows against. The projector's interleaved rotary pairs are put
-back in the release's order for the query and key rows of `attn_qkv` (the value half of its bias stays as stored).
+`--vision-from FILE` (with `--vision-quant mxfp8|i8|bf16`, `mxfp8` by default on this route) adds the Muse Glimmer 1.5
+vision tower from a clip mmproj GGUF (`clip.vision.projector_type muse-glimmer-1.5`): 50 layers of a 1,536-wide ViT (16 heads
+of 96, 8,960-wide MLP, 14-pixel patches merged 2 × 2 over two frames, a 32 × 32 position table), its 4,096-wide adapter
+and the projection to 6,656. `mxfp8` stores the attention projections and `ffn_down` as MXFP8 (type 46: an E8M0 scale per
+32 values, E4M3 codes), `ffn_up` as the release's NVFP4_PLANES (type 45) with its tensor scale, and the small tensors
+BF16: 1.61 GiB, staged in page-locked RAM and read over the bus while an image is encoded. `i8` stores every layer matrix
+as int8 rows with one FP32 scale a row (type 47, `museglimmer.vision.i8`) for the int8 tensor-core product: 1.86 GiB.
+`bf16` stores every tower matrix as BF16 (3.58 GiB) and is the pack the parity tool holds the other towers' rows against.
+The projector's interleaved rotary pairs are put back in the release's order for the query and key rows of `attn_qkv` (the
+value half of its bias stays as stored).
 
 ## Architecture
 
@@ -201,7 +203,8 @@ grammars keep the regular window.
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card; an `i8` tower runs all four
+products on the int8 tensor cores), on the main card. The tower's weights stay in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
 model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
