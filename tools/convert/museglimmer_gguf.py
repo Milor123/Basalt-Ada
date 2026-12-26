@@ -176,11 +176,12 @@ class Plan:
 
 
     def vision(self, src, quant=None):
-        """The vision tower's tensors from a clip mmproj GGUF: layer matrices MXFP8 (type 46) by default,
-        checkpoint_museglimmer_vision.gguf_tower's layout; `quant` "bf16" keeps the BF16 tower."""
+        """The vision tower's tensors from a clip mmproj GGUF: layer matrices BF16 by default (the unquantized tower,
+        checkpoint_museglimmer_vision.gguf_tower's layout); `quant` "mxfp8" stores the tower's attention and
+        `ffn_down` as MXFP8 (1.61 GiB against 3.58 GiB, the route the Loyal Puli pack defaults to)."""
         import checkpoint_museglimmer_vision as MV
         self.sources.append(src)
-        items, v = MV.gguf_tower(src, quant or "mxfp8")
+        items, v = MV.gguf_tower(src, quant or "bf16")
         self.kv.update({A+"vision."+key: val for key, val in v.items()})
         for name, ty, ne, size, fn, how in items:
             self.items.append((name, ty, MV.TYPE_ID[ty], ne, size, lambda fn=fn, size=size: Stream(size, fn()), how))
