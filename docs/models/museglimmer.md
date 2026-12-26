@@ -62,7 +62,8 @@ a 2-bit gain index per 16 weights from {0.62, 0.86, 1.12, 1.48} and an 8-bit log
 (`<name>.in_scale`), rotates it by the normalized 512-point Sylvester-Hadamard transform, multiplies the blocks and
 scales the rows by the release's per-row factor (`<name>.out_scale`). The key and value projections are Q8_0 and the
 embedding Q4_0, their rotation and per-input-channel factor baked in at conversion. The release is text only: no `v.*`
-tower, so `--vision` is not applicable and `--spec 0` applies.
+tower of its own, so a tower needs `--vision-from FILE` (a Muse Glimmer 1.5 clip mmproj GGUF), and `--spec 0` applies
+unless `--drafter DIR` is given.
 
 ```sh
 bin/basalt serve Loyal-Puli-1.5-30B.basalt --kv nvfp4 --max-context 450000 --vram-reserve-mib 128
@@ -74,6 +75,15 @@ At 6.88 GiB of weights it leaves room for the nvfp4 KV pool to 450K on a 12 GB c
 `--drafter DIR` adds the matching DFlash 2 drafter (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): its NVFP4
 projections as ggml NVFP4 blocks (type 40), the convolutions, norms and selector BF16, 1.74 GiB. With `--spec 16` the
 drafts cut decode time; the greedy tokens are unchanged.
+
+`--vision-from FILE` (with `--vision-quant mxfp8|bf16`, `mxfp8` by default) adds the Muse Glimmer 1.5 vision tower from a
+clip mmproj GGUF (`clip.vision.projector_type muse-glimmer-1.5`): 50 layers of a 1,536-wide ViT (16 heads of 96, 8,960-wide
+MLP, 14-pixel patches merged 2 × 2 over two frames, a 32 × 32 position table), its 4,096-wide adapter and the projection
+to 6,656. `mxfp8` stores the attention projections and `ffn_down` as MXFP8 (type 46: an E8M0 scale per 32 values, E4M3
+codes), `ffn_up` as the release's NVFP4_PLANES (type 45) with its tensor scale, and the small tensors BF16: 1.61 GiB,
+staged in page-locked RAM and read over the bus while an image is encoded. `bf16` stores every tower matrix as BF16
+(3.58 GiB) and is the pack the parity tool holds the MXFP8 rows against. The projector's interleaved rotary pairs are put
+back in the release's order for the query and key rows of `attn_qkv` (the value half of its bias stays as stored).
 
 ## Architecture
 
@@ -117,6 +127,12 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
   Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128 inputs.
+- **Ternary packs (`TQ1_G`, type 144):** decode and prompt both run the blocks on q8_1 activations through the decode-
+  once Split: a pass decodes its ternary block once and applies it to every column it takes (8, 16 or 32), and a warp
+  holds two or three rows so one activation read serves them all (one column and under 1,024 rows take the plain multi
+  kernels). A column's bits do not depend on the pass width or the row group. The rotation and the two scales are three
+  kernels beside the product: `tq1g_rot` (bf16 or fp32 rows, 512-point Sylvester-Hadamard in shared memory, one block a
+  row block), `quantize_q8_1_rows`, then the product, then `tq1g_row_scale`.
 
 ## Memory
 
