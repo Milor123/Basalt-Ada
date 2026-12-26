@@ -236,5 +236,10 @@ void tq1g_rot(const void* x, bool x_bf16, const float* in_scale, float* out, int
 /// y[t][r] *= out_scale[r] for r < rows, t < cols (y is [cols][ld] row-major): the per-row factor after a TQ1_G
 /// product.
 void tq1g_row_scale(float* y, const float* out_scale, int rows, int ld, int cols, void* stream);
+/// A TQ1_G matrix [rows][K] (K a multiple of 256) as the row-scaled int8 codes of prefill/i8_gemm.hpp: codes [rows][K] =
+/// rint(w / s) and scales[rows] = s * out_scale[r], s = the row's largest |w| / 127, so a product over them needs no
+/// tq1g_row_scale pass.  A trit's weight is one factor times -1, 0 or +1, so its code is that factor's rounded code
+/// times the trit.
+void tq1g_to_i8(const void* w, const float* out_scale, int64_t rows, int64_t K, int8_t* codes, float* scales, void* stream);
 
 }  // namespace basalt::models::museglimmer
