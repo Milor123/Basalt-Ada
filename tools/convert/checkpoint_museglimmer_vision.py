@@ -322,24 +322,29 @@ def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple
             lambda t=src.need(key, *shape_): iter((bf16_bytes(src.values(t)),)), "to_bf16")
 
     def product(name, x, cols, rows, ty, how):
-        """A layer matrix `x` ([rows][cols] float32) as `name` in type `ty`: mxfp8, nvfp4 or bf16."""
+        """A layer matrix as `name` in type `ty`: mxfp8, nvfp4 or bf16.  `x` is a zero-argument reader that returns
+        the [rows][cols] float32 matrix: it is called only when a chunk of the tensor is asked for, so the plan holds no
+        layer matrix (6.88 GiB of them for the 50-layer tower) and the writer frees each one before the next is read."""
         if ty == "bf16":
-            add(name, "BF16", [cols, rows], _matrix_bytes("BF16", rows, cols), lambda x=x: iter((bf16_bytes(x),)), how)
+            add(name, "BF16", [cols, rows], _matrix_bytes("BF16", rows, cols),
+                lambda x=x: iter((bf16_bytes(x()),)), how)
             return
         if ty == "mxfp8":
             def chunks():
+                m = x()
                 for r0 in range(0, rows, 1024):
-                    yield F8.mxfp8_scaled(x[r0:r0 + 1024], None)
+                    yield F8.mxfp8_scaled(m[r0:r0 + 1024], None)
             add(name, "MXFP8", [cols, rows], _matrix_bytes("MXFP8", rows, cols), chunks, how)
             return
         if rows % 128:
             raise S.ConvertError(f"{name}: {rows} rows is not a whole number of 128-row NVFP4 tiles")
-        s2 = Q35.fp4q_global(float(np.abs(x).max()))
+        s2 = Q35.fp4q_global(float(np.abs(x()).max()))
 
         def nv4():
+            m = x()
             scales = []
             for r0 in range(0, rows, 128):
-                codes, sc = Q35.fp4q_rows(x[r0:r0 + 128], s2)
+                codes, sc = Q35.fp4q_rows(m[r0:r0 + 128], s2)
                 scales.append(sc)
                 yield codes.tobytes()
             yield scale_tiles(np.concatenate(scales)).tobytes()
@@ -349,10 +354,10 @@ def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple
 
     def attn_qkv(b):
         """q, k and v rows stacked (q and k in the release's rotary order)."""
-        ts = [values(b + "attn_" + n + ".weight", W, W).reshape(W, W) for n in ("q", "k", "v")]
-        product(b + "attn_qkv.weight",
-                np.concatenate([neox(ts[0], shape["head_dim"]), neox(ts[1], shape["head_dim"]), ts[2]]),
-                W, 3 * W, quant, "neox_stack")
+        def read():
+            ts = [values(b + "attn_" + n + ".weight", W, W).reshape(W, W) for n in ("q", "k", "v")]
+            return np.concatenate([neox(ts[0], shape["head_dim"]), neox(ts[1], shape["head_dim"]), ts[2]])
+        product(b + "attn_qkv.weight", read, W, 3 * W, quant, "neox_stack")
 
     def attn_qkv_bias(b):
         """q and k in the release's rotary order (llama.cpp interleaves them), v as stored."""
@@ -383,14 +388,16 @@ def gguf_tower(src, quant: str = "mxfp8", shape: dict = TWR) -> tuple[list[tuple
                 small(b + n + ss, b + n + ss, W)
         attn_qkv(b)
         attn_qkv_bias(b)
-        product(b + "attn_out.weight", values(b + "attn_out.weight", W, W).reshape(W, W), W, W, quant, "vision_matrix")
+        product(b + "attn_out.weight", lambda b=b: values(b + "attn_out.weight", W, W).reshape(W, W), W, W, quant,
+                "vision_matrix")
         small(b + "attn_out.bias", b + "attn_out.bias", W)
         # in an MXFP8 tower the MLP's first product stays NVFP4_PLANES, as the release stores it (W4A16 in the engine)
         up_ty = "nvfp4" if quant == "mxfp8" else quant
-        product(b + "ffn_up.weight", values(b + "ffn_up.weight", W, F).reshape(F, W), W, F, up_ty,
+        product(b + "ffn_up.weight", lambda b=b: values(b + "ffn_up.weight", W, F).reshape(F, W), W, F, up_ty,
                 "nvfp4_planes" if up_ty == "nvfp4" and quant == "mxfp8" else "vision_matrix")
         small(b + "ffn_up.bias", b + "ffn_up.bias", F)
-        product(b + "ffn_down.weight", values(b + "ffn_down.weight", F, W).reshape(W, F), F, W, quant, "vision_matrix")
+        product(b + "ffn_down.weight", lambda b=b: values(b + "ffn_down.weight", F, W).reshape(W, F), F, W, quant,
+                "vision_matrix")
         small(b + "ffn_down.bias", b + "ffn_down.bias", W)
     return items, kv
 
