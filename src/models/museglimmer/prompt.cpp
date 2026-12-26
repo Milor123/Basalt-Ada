@@ -48,6 +48,14 @@ struct PromptPath::Carve {
 
 bool PromptPath::normed_input(int l) const { return mxa_ != nullptr || w8_ != nullptr || m_->layer(l).stq_qgkv.blob != nullptr; }
 
+namespace {
+// A ternary pack's prompt products run on the int8 tensor cores where the card has them (compute capability 8.x) and the
+// model's shapes are the int8 tile's (rows and columns multiples of 128).
+bool tq1g_i8(const Geometry& g) {
+    return prompt_i8() && g.n_embd % 128 == 0 && g.n_ff % 128 == 0 && (g.n_head * g.hd) % 128 == 0;
+}
+}  // namespace
+
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8, bool tq1g) {
     const size_t C = (size_t) prompt_chunk(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
@@ -76,7 +84,15 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         gate_ = c.take<float>(C * F), up_ = c.take<float>(C * F), hidden_ = c.take<float>(C * F);
         q8_ = c.take<uint8_t>(prefill::mmq::q8_bytes(C, std::max({F, E, qd})));
         ids_ = c.take<int32_t>((g.hierarchical ? 2 : 1) * C + 1), bounds_ = c.take<int32_t>(2);
+        w8i_ = nullptr, wsi_ = nullptr, x8i_ = nullptr;
         if (tq1g) rot_ = c.take<float>(C * F);   // a TQ1_G product's rotated rows (K up to n_ff)
+        // a ternary pack's products run W8A8 on the int8 tensor cores where the card has them: the layer's matrix decoded
+        // to int8 rows (its row scale carries out_scale) into w8i_ and the rotated rows rounded to int8 into x8i_
+        if (tq1g && tq1g_i8(g)) {
+            w8i_ = c.take<int8_t>(F * E);
+            wsi_ = c.take<float>(std::max(F, E));
+            x8i_ = c.take<uint8_t>(i8::plane_bytes((int64_t) C, (int64_t) F));
+        }
     } else if (!has_stq && prompt_i8()) {
         w8_ = c.take<int8_t>(std::max(std::max(F, 2 * qd + 2 * kd) * E, E * std::max(F, qd)));
         ws_ = c.take<float>(std::max({F, E, 2 * qd + 2 * kd}));
@@ -338,6 +354,17 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         float* dst = (packed || mat.tq1g()) && ld != mat.rows ? gate_ : y;
         if (mat.type == 30) {
             bk::bf16_rows_dot(x, reinterpret_cast<const uint16_t*>(mat.w), dst, rows, mat.rows, mat.K, st);
+        } else if (mat.tq1g() && w8i_) {
+            // a Loyal Puli ternary matrix on the int8 tensor cores: the activation is scaled by in_scale and rotated by the
+            // 512-point Hadamard transform into rot_ (its own buffer: the caller's x is shared by the projections reading
+            // it), then rounded to int8 rows (a scale a token); the matrix is decoded once for this chunk to int8 rows with
+            // its out_scale in each row's scale, so no tq1g_row_scale pass follows the product.
+            tq1g_rot(x, false, mat.in_scale, rot_, (int) mat.K, rows, st);
+            i8::quantize(rot_, i8::In::F32, rows, mat.K, mat.K, x8i_, st);
+            tq1g_to_i8(mat.w, mat.out_scale, mat.rows, mat.K, w8i_, wsi_, st);
+            const i8::Segment s{w8i_, mat.rows, dst, mat.rows, wsi_};
+            i8::gemm_segmented(&s, 1, mat.K, x8i_, rows, i8::Epilogue::Store, st);
+            if (mat.gguf_scale != 1.0f) bk::scale_inplace(dst, rows * mat.rows, mat.gguf_scale, st);
         } else if (mat.tq1g()) {
             // a Loyal Puli ternary matrix: the activation is scaled by in_scale and rotated by the 512-point
             // Hadamard transform into rot_ (its own buffer: the caller's x is shared by the projections reading it),
